@@ -28,6 +28,7 @@
 // VIF1 and GIF registers, GS registers other than CSR, VU1 memory, the GS library calls), it waits
 // for the worker to finish ("sync"). Without PS2X_GFX_THREAD the same hooks only measure how much
 // work could have overlapped.
+void s3ResetVif1Direct(); // ps2_vif1_interpreter.cpp
 namespace s3gsq
 {
     void drain();   // ps2_runtime.cpp: wait for the GS thread's queue to empty
@@ -757,6 +758,7 @@ bool PS2Memory::initialize(size_t ramSize)
     m_path3MaskedFifo.clear();
     m_vif1PendingPath2ImageQwc = 0u;
     m_vif1PendingPath2DirectHl = false;
+    s3ResetVif1Direct();
     resetEeTimers();
 
     try
@@ -1702,6 +1704,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 std::memset(&vif1_regs, 0, sizeof(vif1_regs));
                 m_vif1PendingPath2ImageQwc = 0u;
                 m_vif1PendingPath2DirectHl = false;
+                s3ResetVif1Direct();
                 m_path3Masked = false;
                 if (wasPath3Masked)
                     flushMaskedPath3Packets();

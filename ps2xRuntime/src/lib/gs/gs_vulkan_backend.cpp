@@ -1340,8 +1340,29 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
         m->frame.staleUpload += uint32_t(pages.count());
         m->frame.staleOther -= uint32_t(pages.count()); // afterCpuWrite counts every mark as other
         m->beforeCpuWrite(pages);
+        static const bool dumpUploads = std::getenv("PS2X_DUMP_UPLOAD") != nullptr;
+        const uint32_t copiedBefore = dumpUploads ? m->cpu.GetTransferSnapshot().copiedPixels : 1u;
         m->cpu.UploadImage(data, sizeBytes);
         m->afterCpuWrite(pages);
+        // s3recomp debug: PS2X_DUMP_UPLOAD=<dbp hex> keeps the raw data of the latest host-to-local
+        // transfer to that block, per format and size, in logs/upload-<dbp>-psm<psm>-<w>x<h>.raw
+        // (whatever data arrived, which may be less than the transfer's size).
+        static const char *dumpSpec = std::getenv("PS2X_DUMP_UPLOAD");
+        if (dumpSpec && data && sizeBytes && m->uploadCmd.bitbltbuf.dbp == static_cast<uint32_t>(std::strtoul(dumpSpec, nullptr, 16)))
+        {
+            static std::vector<uint8_t> buf;
+            if (copiedBefore == 0u)
+                buf.clear();
+            buf.insert(buf.end(), data, data + sizeBytes);
+            const GSTransferCommand &c = m->uploadCmd;
+            char name[96];
+            std::snprintf(name, sizeof(name), "logs/upload-%x-psm%x-%ux%u.raw", c.bitbltbuf.dbp, c.bitbltbuf.dpsm, c.trxreg.rrw, c.trxreg.rrh);
+            if (FILE *f = std::fopen(name, "wb"))
+            {
+                std::fwrite(buf.data(), 1, buf.size(), f);
+                std::fclose(f);
+            }
+        }
         return;
     }
     m->cpu.UploadImage(data, sizeBytes);

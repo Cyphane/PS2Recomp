@@ -26,6 +26,15 @@ enum VIFCmd : uint8_t
     VIF_DIRECTHL = 0x51,
 };
 
+// s3recomp: what is left of a DIRECT whose data ran past the end of a processVIF1Data call.
+static uint32_t s_vif1DirectRemainQwc = 0u;
+static bool s_vif1DirectRemainHl = false;
+void s3ResetVif1Direct()
+{
+    s_vif1DirectRemainQwc = 0u;
+    s_vif1DirectRemainHl = false;
+}
+
 namespace
 {
     constexpr uint8_t kGifFmtImage = 2u;
@@ -306,32 +315,52 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
     uint32_t pos = 0;
 
-    while (pos + 4 <= sizeBytes)
-    {
-        if (m_vif1PendingPath2ImageQwc != 0u)
+    // s3recomp: DIRECT/DIRECTHL data goes to GIF PATH2. A GIF IMAGE whose data runs past the end of
+    // one DIRECT continues in the data of the following DIRECTs; the VIF still reads its VIFcodes
+    // (such as the NOP and DIRECT a DMA tag carries with CHCR.TTE) in between. Taking the bytes after
+    // the DIRECT as image data straight away, VIFcodes included, moved such images by those 8 bytes
+    // (4 pixels at 16 bits: the cut-off battle HP digits).
+    auto feedPath2 = [&](const uint8_t *p, uint32_t nqw, bool directHl) {
+        while (nqw != 0u && m_vif1PendingPath2ImageQwc != 0u)
         {
-            const uint32_t availableQw = (sizeBytes - pos) / 16u;
-            if (availableQw == 0u)
-            {
-                break;
-            }
-
-            const uint32_t chunkQw = std::min<uint32_t>(m_vif1PendingPath2ImageQwc, availableQw);
+            const uint32_t chunkQw = std::min<uint32_t>({m_vif1PendingPath2ImageQwc, nqw, 0x7FFFu});
             std::vector<uint8_t> imagePacket(16u + static_cast<size_t>(chunkQw) * 16u, 0u);
             const uint64_t imageTag =
                 static_cast<uint64_t>(chunkQw & 0x7FFFu) |
                 ((m_vif1PendingPath2ImageQwc == chunkQw) ? (1ull << 15) : 0ull) |
                 (static_cast<uint64_t>(kGifFmtImage) << 58);
             std::memcpy(imagePacket.data(), &imageTag, sizeof(imageTag));
-            std::memcpy(imagePacket.data() + 16u, data + pos, static_cast<size_t>(chunkQw) * 16u);
+            std::memcpy(imagePacket.data() + 16u, p, static_cast<size_t>(chunkQw) * 16u);
             submitGifPacket(GifPathId::Path2, imagePacket.data(), static_cast<uint32_t>(imagePacket.size()), true, m_vif1PendingPath2DirectHl);
-
-            pos += chunkQw * 16u;
+            p += chunkQw * 16u;
+            nqw -= chunkQw;
             m_vif1PendingPath2ImageQwc -= chunkQw;
             if (m_vif1PendingPath2ImageQwc == 0u)
-            {
                 m_vif1PendingPath2DirectHl = false;
-            }
+        }
+        if (nqw == 0u)
+            return;
+        submitGifPacket(GifPathId::Path2, p, nqw * 16u, true, directHl);
+        const uint32_t pendingImageQw = pendingGifImageQwc(p, nqw * 16u);
+        if (pendingImageQw != 0u)
+        {
+            m_vif1PendingPath2ImageQwc = pendingImageQw;
+            m_vif1PendingPath2DirectHl = directHl;
+        }
+    };
+
+    while (pos + 4 <= sizeBytes)
+    {
+        // s3recomp: the rest of a DIRECT whose data did not all arrive in the previous call.
+        if (s_vif1DirectRemainQwc != 0u)
+        {
+            const uint32_t availableQw = (sizeBytes - pos) / 16u;
+            if (availableQw == 0u)
+                break;
+            const uint32_t chunkQw = std::min<uint32_t>(s_vif1DirectRemainQwc, availableQw);
+            feedPath2(data + pos, chunkQw, s_vif1DirectRemainHl);
+            pos += chunkQw * 16u;
+            s_vif1DirectRemainQwc -= chunkQw;
             continue;
         }
 
@@ -502,22 +531,16 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             if (qwCount > availableQw)
                 qwCount = availableQw;
 
+            const bool directHl = (opcode == VIF_DIRECTHL);
             if (qwCount > 0)
-            {
-                const bool directHl = (opcode == VIF_DIRECTHL);
-                submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);
-
-                const uint32_t pendingImageQw = pendingGifImageQwc(data + pos, qwCount * 16u);
-                if (pendingImageQw != 0u)
-                {
-                    m_vif1PendingPath2ImageQwc = pendingImageQw;
-                    m_vif1PendingPath2DirectHl = directHl;
-                }
-            }
+                feedPath2(data + pos, qwCount, directHl);
 
             pos += qwCount * 16;
             if (truncated)
             {
+                // the rest of this DIRECT's data comes in the next call
+                s_vif1DirectRemainQwc = (imm == 0 ? 65536u : static_cast<uint32_t>(imm)) - qwCount;
+                s_vif1DirectRemainHl = directHl;
                 pos = sizeBytes;
                 break;
             }
