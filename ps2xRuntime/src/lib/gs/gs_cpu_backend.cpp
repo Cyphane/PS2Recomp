@@ -7,6 +7,11 @@
 #include "runtime/gs/ps2_gs_psmt8.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "ps2_log.h"
+namespace GSMem
+{
+    // ps2_gs_memory.cpp (s3recomp): n pixels of one row from packed data; returns bytes per pixel.
+    u32 WriteRun(u32 psm, u8 *data, u32 bp, u32 bw, u32 x, u32 y, const u8 *src, u32 n);
+}
 #include <atomic>
 #include <algorithm>
 #include <cmath>
@@ -1536,6 +1541,26 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
         m_transferState.x = dsax + (m_transferState.copiedPixels % rrw);
         m_transferState.y = m_transfer.trxpos.dsay + (m_transferState.copiedPixels / rrw);
     };
+
+    // s3recomp: whole runs of pixels within a row at a time for the 32/16/8-bit formats (the same
+    // writes as the per-pixel loop below, in the same order).
+    if (dpsm == GS_PSM_CT32 || dpsm == GS_PSM_Z32 || dpsm == GS_PSM_CT16 || dpsm == GS_PSM_CT16S ||
+        dpsm == GS_PSM_Z16 || dpsm == GS_PSM_Z16S || dpsm == GS_PSM_T8 || dpsm == GS_PSM_T8H)
+    {
+        const uint32_t bpp = (dpsm == GS_PSM_CT32 || dpsm == GS_PSM_Z32) ? 4u : (dpsm == GS_PSM_T8 || dpsm == GS_PSM_T8H) ? 1u : 2u;
+        while (offset < sizeBytes && m_transferState.direction == 0u)
+        {
+            const uint32_t copied = m_transferState.copiedPixels;
+            const uint32_t inRow = rrw - (copied % rrw);
+            const uint32_t n = std::min(std::min(inRow, m_transferState.totalPixels - copied), (sizeBytes - offset) / bpp);
+            if (n == 0u)
+                return;
+            GSMem::WriteRun(dpsm, m_vram, dbp, dbw, m_transferState.x, m_transferState.y, data + offset, n);
+            offset += n * bpp;
+            advancePixel(n);
+        }
+        return;
+    }
 
     while (offset < sizeBytes && m_transferState.direction == 0u)
     {

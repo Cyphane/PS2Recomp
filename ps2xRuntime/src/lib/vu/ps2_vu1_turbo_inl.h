@@ -90,8 +90,27 @@ namespace vu1turbo
 
 // One FMAC of a turbo segment. WantMac: compute its MAC result into mac. WantCur: compute its current
 // status bits (Z, S, U, O) into cur. Sticky bits always accumulate into st.
+template <uint32_t I, bool WantMac, bool WantCur, bool Cold>
+VU1_FORCEINLINE void vu1TurboFmacT(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &mac, uint32_t &cur);
+
+// The inline version handles the common case. When a written lane has an unusual operand or result,
+// the cold version (out of line) tries again with the operands normalized (an infinity or NaN acts
+// as a signed FLT_MAX, as normalizeOperand makes it) and with a multiply-add whose rounded product
+// cancelled acc to zero judged exactly; only what that cannot judge goes to the exact scalar code.
 template <uint32_t I, bool WantMac, bool WantCur>
 VU1_FORCEINLINE void vu1TurboFmac(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &mac, uint32_t &cur)
+{
+    vu1TurboFmacT<I, WantMac, WantCur, false>(v, st, mac, cur);
+}
+
+template <uint32_t I, bool WantMac, bool WantCur>
+VU1_NOINLINE void vu1TurboFmacCold(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &mac, uint32_t &cur)
+{
+    vu1TurboFmacT<I, WantMac, WantCur, true>(v, st, mac, cur);
+}
+
+template <uint32_t I, bool WantMac, bool WantCur, bool Cold>
+VU1_FORCEINLINE void vu1TurboFmacT(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &mac, uint32_t &cur)
 {
     using namespace vu1turbo;
     constexpr FmacInfo info = fmacInfo(I);
@@ -104,7 +123,10 @@ VU1_FORCEINLINE void vu1TurboFmac(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &ma
     constexpr uint32_t fs = (I >> 11) & 0x1Fu, ft = (I >> 16) & 0x1Fu, fd = (I >> 6) & 0x1Fu;
     VU1State &s = v.m_state;
 
-    auto load = [](const float *p) -> __m128 { return _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p))); };
+    auto load = [](const float *p) -> __m128 {
+        const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+        return _mm_castsi128_ps(Cold ? vu1inl::normalize4(b) : b);
+    };
     auto nonFinite = [](__m128 x) -> __m128i {
         const __m128i expMask = _mm_set1_epi32(0x7F800000);
         return _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(x), expMask), expMask);
@@ -131,12 +153,14 @@ VU1_FORCEINLINE void vu1TurboFmac(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &ma
         }
     }
 
-    __m128i unusualOperands = _mm_or_si128(nonFinite(vs), nonFinite(right));
+    // normalized operands (cold version) are never infinities or NaNs
+    __m128i unusualOperands = Cold ? _mm_setzero_si128() : _mm_or_si128(nonFinite(vs), nonFinite(right));
     __m128 result;
     __m128i unusual;
     __m128 zeroLanes;           // exact zero results
     __m128 productZero = _mm_setzero_ps();
     __m128 product = _mm_setzero_ps();
+    __m128 signSrc;             // sign bits for the flags: the result's, or a cancelled sum's exact sign
     if constexpr (info.kind == kAdd || info.kind == kSub)
     {
         result = info.kind == kAdd ? _mm_add_ps(vs, right) : _mm_sub_ps(vs, right);
@@ -146,6 +170,7 @@ VU1_FORCEINLINE void vu1TurboFmac(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &ma
                                            _mm_castps_si128(cancels));
         unusual = _mm_andnot_si128(zero, vu1inl::unusual4(rb));
         zeroLanes = _mm_castsi128_ps(zero);
+        signSrc = result;
     }
     else
     {
@@ -157,20 +182,43 @@ VU1_FORCEINLINE void vu1TurboFmac(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &ma
             result = product;
             unusual = productUnusual;
             zeroLanes = productZero;
+            signSrc = result;
         }
         else
         {
             const __m128 acc = load(s.acc);
-            unusualOperands = _mm_or_si128(unusualOperands, nonFinite(acc));
+            if constexpr (!Cold)
+                unusualOperands = _mm_or_si128(unusualOperands, nonFinite(acc));
             result = info.kind == kMadd ? _mm_add_ps(acc, product) : _mm_sub_ps(acc, product);
             const __m128 resultZero = _mm_and_ps(productZero, _mm_cmpeq_ps(acc, _mm_setzero_ps()));
             unusual = _mm_or_si128(_mm_andnot_si128(_mm_castps_si128(resultZero), vu1inl::unusual4(_mm_castps_si128(result))), productUnusual);
             zeroLanes = resultZero;
+            signSrc = result;
+            if constexpr (Cold)
+            {
+                // a zero from a normal product cancelling acc: judged exactly (vu1inl::cancelledSumFlags)
+                const __m128i cancel = _mm_andnot_si128(
+                    _mm_or_si128(_mm_castps_si128(resultZero), productUnusual),
+                    _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(result), _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128()));
+                const uint32_t cancelBits = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(cancel))) & moveMask;
+                uint32_t cz = 0u, cs = 0u;
+                if (cancelBits != 0u && vu1inl::cancelledSumFlags<info.kind == kMadd>(acc, vs, right, cancelBits, cz, cs))
+                {
+                    unusual = _mm_andnot_si128(cancel, unusual);
+                    zeroLanes = _mm_or_ps(zeroLanes, vu1inl::bitsToMask(cz));
+                    signSrc = _mm_or_ps(_mm_andnot_ps(vu1inl::bitsToMask(cancelBits), result), vu1inl::bitsToMask(cs));
+                }
+            }
         }
     }
     unusual = _mm_or_si128(unusual, unusualOperands);
     if (__builtin_expect((static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(unusual))) & moveMask) != 0u, 0))
     {
+        if constexpr (!Cold)
+        {
+            vu1TurboFmacCold<I, WantMac, WantCur>(v, st, mac, cur);
+            return;
+        }
         v.turboUpperSlow(I);
         if (v.m_capValid)
         {
@@ -189,7 +237,7 @@ VU1_FORCEINLINE void vu1TurboFmac(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &ma
     else
         _mm_storeu_ps(dst, _mm_blendv_ps(_mm_loadu_ps(dst), result, lm));
     st.zero = _mm_or_ps(st.zero, _mm_and_ps(zeroLanes, lm));
-    st.sign = _mm_or_ps(st.sign, _mm_and_ps(result, lm));
+    st.sign = _mm_or_ps(st.sign, _mm_and_ps(signSrc, lm));
     if constexpr (info.kind == kMadd || info.kind == kMsub)
     {
         // extra sticky bits: a zero product (Z) and a negative product (S) in a written lane
@@ -199,7 +247,7 @@ VU1_FORCEINLINE void vu1TurboFmac(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &ma
     if constexpr (WantMac || WantCur)
     {
         const uint32_t zeros = static_cast<uint32_t>(_mm_movemask_ps(zeroLanes)) & moveMask;
-        const uint32_t signs = static_cast<uint32_t>(_mm_movemask_ps(result)) & moveMask;
+        const uint32_t signs = static_cast<uint32_t>(_mm_movemask_ps(signSrc)) & moveMask;
         if constexpr (WantMac)
             mac = static_cast<uint32_t>(vu1inl::kRev4[zeros]) | (static_cast<uint32_t>(vu1inl::kRev4[signs]) << 4);
         if constexpr (WantCur)

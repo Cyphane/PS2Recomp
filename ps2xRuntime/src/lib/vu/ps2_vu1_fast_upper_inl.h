@@ -15,6 +15,13 @@
 #else
 #define VU1_FORCEINLINE inline __attribute__((always_inline))
 #endif
+#ifndef VU1_NOINLINE
+#if defined(_MSC_VER) && !defined(__clang__)
+#define VU1_NOINLINE __declspec(noinline)
+#else
+#define VU1_NOINLINE __attribute__((noinline, cold))
+#endif
+#endif
 
 namespace vu1inl
 {
@@ -343,6 +350,44 @@ namespace vu1inl
     }
     // VU lane masks are x=8 .. w=1; SSE movemask bits are x=1 .. w=8.
     constexpr uint8_t kRev4[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+    // SSE movemask bits -> four-lane all-ones masks.
+    alignas(16) constexpr int32_t kBitsToMask[16][4] = {
+        {0, 0, 0, 0}, {-1, 0, 0, 0}, {0, -1, 0, 0}, {-1, -1, 0, 0},
+        {0, 0, -1, 0}, {-1, 0, -1, 0}, {0, -1, -1, 0}, {-1, -1, -1, 0},
+        {0, 0, 0, -1}, {-1, 0, 0, -1}, {0, -1, 0, -1}, {-1, -1, 0, -1},
+        {0, 0, -1, -1}, {-1, 0, -1, -1}, {0, -1, -1, -1}, {-1, -1, -1, -1}};
+    VU1_FORCEINLINE __m128 bitsToMask(uint32_t bits)
+    {
+        return _mm_castsi128_ps(_mm_load_si128(reinterpret_cast<const __m128i *>(kBitsToMask[bits & 15u])));
+    }
+    // s3recomp: the exact judgement of acc +- vs*right in lanes (SSE bits) where the rounded result
+    // cancelled to zero with normal acc and product - what calculateFmacExactResult and
+    // normalizeFmacExactResult give. The product of two floats is exact in double, and the sum is too
+    // (acc equals the rounded product, so they are within a factor of two). An exact zero reports Z;
+    // any other exact value keeps the zero result and reports only its sign, unless it is below
+    // FLT_MIN (underflow), which returns false for the exact path.
+    template <bool Madd>
+    VU1_FORCEINLINE bool cancelledSumFlags(__m128 acc, __m128 vs, __m128 right, uint32_t lanes,
+                                           uint32_t &zeroBits, uint32_t &signBits)
+    {
+        const __m128d plo = _mm_mul_pd(_mm_cvtps_pd(vs), _mm_cvtps_pd(right));
+        const __m128d phi = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(vs, vs)), _mm_cvtps_pd(_mm_movehl_ps(right, right)));
+        const __m128d alo = _mm_cvtps_pd(acc), ahi = _mm_cvtps_pd(_mm_movehl_ps(acc, acc));
+        const __m128d elo = Madd ? _mm_add_pd(alo, plo) : _mm_sub_pd(alo, plo);
+        const __m128d ehi = Madd ? _mm_add_pd(ahi, phi) : _mm_sub_pd(ahi, phi);
+        const __m128d zero = _mm_setzero_pd();
+        const __m128d absMask = _mm_castsi128_pd(_mm_set1_epi64x(0x7FFFFFFFFFFFFFFFll));
+        const __m128d minNormal = _mm_set1_pd(static_cast<double>(std::numeric_limits<float>::min()));
+        const uint32_t z = static_cast<uint32_t>(_mm_movemask_pd(_mm_cmpeq_pd(elo, zero))) |
+                           (static_cast<uint32_t>(_mm_movemask_pd(_mm_cmpeq_pd(ehi, zero))) << 2);
+        const uint32_t tiny = static_cast<uint32_t>(_mm_movemask_pd(_mm_cmplt_pd(_mm_and_pd(elo, absMask), minNormal))) |
+                              (static_cast<uint32_t>(_mm_movemask_pd(_mm_cmplt_pd(_mm_and_pd(ehi, absMask), minNormal))) << 2);
+        if ((tiny & ~z & lanes) != 0u)
+            return false;
+        zeroBits = z & lanes;
+        signBits = (static_cast<uint32_t>(_mm_movemask_pd(elo)) | (static_cast<uint32_t>(_mm_movemask_pd(ehi)) << 2)) & lanes;
+        return true;
+    }
 }
 
 // s3recomp: four-lane fast path for the common FMAC operations. It handles an instruction only when

@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_frontend.h"
+#include "gs_vulkan_backend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
@@ -756,6 +757,23 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
+    // s3recomp: one backend lock for the whole packet instead of one per primitive (the lock order
+    // stays m_stateMutex, then the backend's; the presenter takes the backend's alone).
+    struct PacketHold
+    {
+        GSVulkanBackend *vk = nullptr;
+        bool held = false;
+        explicit PacketHold(GSRasterBackend *b) : vk(dynamic_cast<GSVulkanBackend *>(b))
+        {
+            if (vk)
+                held = vk->HoldOnThisThread();
+        }
+        ~PacketHold()
+        {
+            if (held)
+                vk->ReleaseThreadHold();
+        }
+    } packetHold(m_backend.get());
 
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
         return;

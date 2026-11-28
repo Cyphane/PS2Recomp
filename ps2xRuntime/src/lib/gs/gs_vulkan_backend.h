@@ -47,6 +47,13 @@ public:
     void SnapshotVram(std::vector<uint8_t> &out) const override;
     GSTransferSnapshot GetTransferSnapshot() const override;
 
+    // s3recomp: the calling thread takes the backend lock and keeps it until ReleaseThreadHold, and
+    // the backend's own calls on that thread skip locking meanwhile. GS::processGIFPacket holds it
+    // for a whole packet instead of locking once per primitive. Returns false (and takes nothing)
+    // when this thread already holds it.
+    bool HoldOnThisThread();
+    void ReleaseThreadHold();
+
     struct Impl;
 
 private:

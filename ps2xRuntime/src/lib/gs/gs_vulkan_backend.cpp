@@ -225,6 +225,11 @@ struct GSVulkanBackend::Impl
     //   dirty - the GPU copy holds pixels the CPU copy does not have yet
     //   used  - draws recorded in the current submission read or write the page
     PageSet stale, dirty, used;
+    // s3recomp: presentation snapshot of local memory, kept equal to the CPU copy by copying only
+    // the pages whose CPU copy changed since it was last updated (snapChanged).
+    std::vector<uint8_t> snap;
+    PageSet snapChanged;
+    bool snapValid = false;
 
     std::array<uint16_t, 512> clut{};
     std::array<uint32_t, 2> clutCbp{};
@@ -233,7 +238,41 @@ struct GSVulkanBackend::Impl
     uint32_t clutRingWord = 0;
 
     PageSet uploadPages;
+    GSTransferCommand uploadCmd{};
     bool uploadActive = false;
+
+    // s3recomp: the pages one chunk of the active host-to-local transfer writes - the rows from the
+    // transfer's current position that sizeBytes of data reach (one row extra for safety). The whole
+    // transfer's pages when that cannot be worked out.
+    PageSet uploadChunkPages(const uint8_t *data, uint32_t sizeBytes) const
+    {
+        const uint32_t rrw = uploadCmd.trxreg.rrw, rrh = uploadCmd.trxreg.rrh;
+        const GSTransferSnapshot ts = cpu.GetTransferSnapshot();
+        // Data the CPU copy ignores (GSCpuBackend::UploadImage): none, or the transfer has finished.
+        // The GIF path keeps calling with empty chunks after a transfer ends, and marking the whole
+        // image for each one sent it to the GPU again before every draw (the battle transition).
+        if (!data || sizeBytes == 0u || rrw == 0u || rrh == 0u || ts.direction != 0u || ts.totalPixels == 0u ||
+            ts.copiedPixels >= ts.totalPixels)
+            return PageSet{};
+        uint32_t bits = 0u;
+        switch (uploadCmd.bitbltbuf.dpsm)
+        {
+        case GS_PSM_CT32: case GS_PSM_Z32: bits = 32u; break;
+        case GS_PSM_CT24: case GS_PSM_Z24: bits = 24u; break;
+        case GS_PSM_CT16: case GS_PSM_CT16S: case GS_PSM_Z16: case GS_PSM_Z16S: bits = 16u; break;
+        case GS_PSM_T8: case GS_PSM_T8H: bits = 8u; break;
+        case GS_PSM_T4: case GS_PSM_T4HL: case GS_PSM_T4HH: bits = 4u; break;
+        default: return uploadPages;
+        }
+        if (ts.totalPixels != rrw * rrh)
+            return uploadPages;
+        const uint64_t pixels = (uint64_t(sizeBytes) * 8u + bits - 1u) / bits + 1u;
+        const uint64_t firstRow = ts.copiedPixels / rrw;
+        const uint64_t lastRow = std::min<uint64_t>(rrh - 1u, (ts.copiedPixels + pixels) / rrw + 1u);
+        const Rect r{uploadCmd.trxpos.dsax, int(uploadCmd.trxpos.dsay + firstRow),
+                     uploadCmd.trxpos.dsax + int(rrw) - 1, int(uploadCmd.trxpos.dsay + lastRow)};
+        return pagesFor(uploadCmd.bitbltbuf.dbp, std::max<uint32_t>(uploadCmd.bitbltbuf.dbw, 1u), uploadCmd.bitbltbuf.dpsm, r) & uploadPages;
+    }
 
     uint64_t statPrims = 0, statFlushes = 0, statPageUploads = 0, statPageDownloads = 0;
     // Why GPU submissions happen (PS2X_VK_STATS): 0 staging full, 1 CPU read (draw/CLUT/transfer),
@@ -241,6 +280,68 @@ struct GSVulkanBackend::Impl
     // 5 vertex/draw buffers full, 6 presentation read-back, 7 other.
     uint64_t statReason[8] = {};
     int flushReason = 7;
+
+    // s3recomp: per-presented-frame counters (PS2X_VK_FRAMESTATS): why the GPU work was submitted,
+    // what was uploaded, and which transfers the game made.
+    struct FrameStats
+    {
+        uint32_t reason[8] = {};
+        uint32_t pagesUp = 0, pagesDown = 0, refreshes = 0, prims = 0;
+        uint32_t transfers[3] = {};
+        uint32_t chunks = 0, staleUpload = 0, staleOther = 0, upTex = 0, upFb = 0;
+        uint64_t transferPixels[3] = {};
+        struct Dest { uint32_t dir, bp, bw, psm, w, h, n; };
+        Dest dests[16] = {};
+        uint32_t destCount = 0;
+    } frame;
+    void noteTransfer(const GSTransferCommand &c)
+    {
+        const uint32_t dir = c.direction;
+        if (dir > 2u)
+            return;
+        ++frame.transfers[dir];
+        frame.transferPixels[dir] += uint64_t(c.trxreg.rrw) * c.trxreg.rrh;
+        const uint32_t bp = dir == 1u ? c.bitbltbuf.sbp : c.bitbltbuf.dbp;
+        const uint32_t bw = dir == 1u ? c.bitbltbuf.sbw : c.bitbltbuf.dbw;
+        const uint32_t psm = dir == 1u ? c.bitbltbuf.spsm : c.bitbltbuf.dpsm;
+        for (uint32_t i = 0; i < frame.destCount; ++i)
+        {
+            FrameStats::Dest &d = frame.dests[i];
+            if (d.dir == dir && d.bp == bp && d.psm == psm && d.w == c.trxreg.rrw && d.h == c.trxreg.rrh)
+            {
+                ++d.n;
+                return;
+            }
+        }
+        if (frame.destCount < 16u)
+            frame.dests[frame.destCount++] = {dir, bp, bw, psm, uint32_t(c.trxreg.rrw), uint32_t(c.trxreg.rrh), 1u};
+    }
+    void reportFrame()
+    {
+        static const bool on = std::getenv("PS2X_VK_FRAMESTATS") != nullptr;
+        if (on)
+        {
+            uint32_t flushes = 0;
+            for (uint32_t r : frame.reason)
+                flushes += r;
+            if (flushes >= 4u || frame.reason[0] != 0u)
+            {
+                std::fprintf(stderr, "[gs-frame] prims=%u flushes=%u (stage %u read %u wgpu %u wq %u clut %u buf %u pres %u) up=%u down=%u refresh=%u xfer h2l=%u/%llupx l2h=%u/%llupx l2l=%u/%llupx\n",
+                             frame.prims, flushes, frame.reason[0], frame.reason[1], frame.reason[2], frame.reason[3], frame.reason[4],
+                             frame.reason[5], frame.reason[6], frame.pagesUp, frame.pagesDown, frame.refreshes,
+                             frame.transfers[0], (unsigned long long)frame.transferPixels[0], frame.transfers[1],
+                             (unsigned long long)frame.transferPixels[1], frame.transfers[2], (unsigned long long)frame.transferPixels[2]);
+                std::fprintf(stderr, "[gs-frame]   chunks=%u stale-marked upload=%u other=%u refreshed tex=%u fb/z=%u\n",
+                             frame.chunks, frame.staleUpload, frame.staleOther, frame.upTex, frame.upFb);
+                for (uint32_t i = 0; i < frame.destCount; ++i)
+                {
+                    const FrameStats::Dest &d = frame.dests[i];
+                    std::fprintf(stderr, "[gs-frame]   dir%u bp=%u bw=%u psm=%u %ux%u x%u\n", d.dir, d.bp, d.bw, d.psm, d.w, d.h, d.n);
+                }
+            }
+        }
+        frame = FrameStats{};
+    }
 
     uint32_t findMemoryType(uint32_t bits, VkMemoryPropertyFlags want)
     {
@@ -600,6 +701,7 @@ struct GSVulkanBackend::Impl
             return;
         ++statFlushes;
         ++statReason[flushReason & 7];
+        ++frame.reason[flushReason & 7];
         flushReason = 7;
         vkResetCommandBuffer(cmd, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -693,6 +795,8 @@ struct GSVulkanBackend::Impl
             for (const VkBufferCopy &r : regions)
                 std::memcpy(vram + r.dstOffset, static_cast<uint8_t *>(readback.mapped) + r.dstOffset, static_cast<size_t>(r.size));
             statPageDownloads += download.count();
+            frame.pagesDown += uint32_t(download.count());
+            snapChanged |= download;
         }
         uploads.clear();
         runs.clear();
@@ -729,6 +833,8 @@ struct GSVulkanBackend::Impl
         // Its own run (never merged), so a page appears at most once per copy command.
         runs.push_back({Topo::Upload, firstUpload, static_cast<uint32_t>(uploads.size()) - firstUpload});
         statPageUploads += need.count();
+        frame.pagesUp += uint32_t(need.count());
+        ++frame.refreshes;
         stale &= ~need;
     }
 
@@ -759,7 +865,12 @@ struct GSVulkanBackend::Impl
         // after those draws (see execute).
     }
 
-    void afterCpuWrite(const PageSet &pages) { stale |= pages; }
+    void afterCpuWrite(const PageSet &pages)
+    {
+        frame.staleOther += uint32_t(pages.count());
+        stale |= pages;
+        snapChanged |= pages;
+    }
 
     // ---------------------------------------------------------------- CLUT
     void loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
@@ -866,6 +977,7 @@ struct GSVulkanBackend::Impl
         if (b.vertexCount < needed || !isRenderablePsm(ctx.frame.psm))
             return;
         ++statPrims;
+        ++frame.prims;
 
         const uint32_t emit = st.prim.type == GS_PRIM_SPRITE ? 6u : needed;
         if (VkDeviceSize(vertexCount + emit) * sizeof(GpuVertex) > vertices.size ||
@@ -913,6 +1025,8 @@ struct GSVulkanBackend::Impl
             texPages = pagesFor(ctx.tex0.tbp0, std::max<uint32_t>(ctx.tex0.tbw, 1u), ctx.tex0.psm, Rect{0, 0, int(texW) - 1, int(texH) - 1});
         }
         const PageSet touched = fbPages | zPages | texPages;
+        frame.upTex += uint32_t((texPages & stale & ~(fbPages | zPages)).count());
+        frame.upFb += uint32_t(((fbPages | zPages) & stale).count());
         refreshPages(touched);
         const uint32_t clutWord = (tme && (isFourBit(ctx.tex0.psm) || isEightBit(ctx.tex0.psm))) ? currentClutWord() : 0u;
 
@@ -1077,8 +1191,52 @@ struct GSVulkanBackend::Impl
         clutCbp.fill(0);
         ++clutVersion;
         uploadActive = false;
+        snapValid = false;
     }
 };
+
+// s3recomp: backend lock that a thread may already hold for a whole GIF packet (HoldOnThisThread).
+namespace
+{
+    thread_local const void *t_heldBackend = nullptr;
+}
+struct BackendLock
+{
+    std::mutex *mu = nullptr;
+    explicit BackendLock(GSVulkanBackend::Impl *impl);
+    ~BackendLock()
+    {
+        if (mu)
+            mu->unlock();
+    }
+    BackendLock(const BackendLock &) = delete;
+    BackendLock &operator=(const BackendLock &) = delete;
+};
+BackendLock::BackendLock(GSVulkanBackend::Impl *impl)
+{
+    if (t_heldBackend != impl)
+    {
+        impl->mutex.lock();
+        mu = &impl->mutex;
+    }
+}
+
+bool GSVulkanBackend::HoldOnThisThread()
+{
+    if (t_heldBackend == m.get())
+        return false;
+    m->mutex.lock();
+    t_heldBackend = m.get();
+    return true;
+}
+
+void GSVulkanBackend::ReleaseThreadHold()
+{
+    if (t_heldBackend != m.get())
+        return;
+    t_heldBackend = nullptr;
+    m->mutex.unlock();
+}
 
 // -------------------------------------------------------------------- public interface
 
@@ -1102,7 +1260,7 @@ std::unique_ptr<GSRasterBackend> GSVulkanBackend::TryCreate(std::string &whyNot)
 void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 {
     m->cpu.Initialize(vram, vramSize);
-    std::lock_guard<std::mutex> lock(m->mutex);
+    BackendLock lock(m.get());
     m->vram = vram;
     m->vramSize = vramSize;
     m->resetState();
@@ -1110,7 +1268,7 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 
 void GSVulkanBackend::Reset()
 {
-    std::lock_guard<std::mutex> lock(m->mutex);
+    BackendLock lock(m.get());
     if (m->vram)
     {
         m->beforeCpuRead(m->dirty);
@@ -1122,7 +1280,7 @@ void GSVulkanBackend::Reset()
 
 void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 {
-    std::lock_guard<std::mutex> lock(m->mutex);
+    BackendLock lock(m.get());
     if (!m->vram)
         return;
     m->submit(batch);
@@ -1131,22 +1289,24 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 
 void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
-    std::lock_guard<std::mutex> lock(m->mutex);
+    BackendLock lock(m.get());
     if (m->vram)
         m->loadClut(tex0, texclut);
 }
 
 void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
 {
-    std::lock_guard<std::mutex> lock(m->mutex);
+    BackendLock lock(m.get());
     m->uploadActive = false;
+    m->noteTransfer(command);
     if (m->vram)
     {
         switch (command.direction)
         {
         case 0u:
+            // the chunks mark the pages they write (UploadImage)
             m->uploadPages = m->transferDestPages(command);
-            m->beforeCpuWrite(m->uploadPages);
+            m->uploadCmd = command;
             m->uploadActive = true;
             break;
         case 1u:
@@ -1170,13 +1330,18 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
 
 void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
-    std::lock_guard<std::mutex> lock(m->mutex);
+    BackendLock lock(m.get());
     if (m->uploadActive)
     {
-        // Draws between chunks may have used these pages since the transfer started.
-        m->beforeCpuWrite(m->uploadPages);
+        // Only the pages this chunk writes: a large image sent in many chunks, with draws in between
+        // that use its pages, otherwise sent the whole image to the GPU again after every chunk.
+        const PageSet pages = m->uploadChunkPages(data, sizeBytes);
+        ++m->frame.chunks;
+        m->frame.staleUpload += uint32_t(pages.count());
+        m->frame.staleOther -= uint32_t(pages.count()); // afterCpuWrite counts every mark as other
+        m->beforeCpuWrite(pages);
         m->cpu.UploadImage(data, sizeBytes);
-        m->afterCpuWrite(m->uploadPages);
+        m->afterCpuWrite(pages);
         return;
     }
     m->cpu.UploadImage(data, sizeBytes);
@@ -1192,7 +1357,7 @@ void GSVulkanBackend::TextureFlush()
 
 void GSVulkanBackend::Sync(GSSyncReason reason)
 {
-    std::lock_guard<std::mutex> lock(m->mutex);
+    BackendLock lock(m.get());
     if (m->vram && (reason == GSSyncReason::Reset || reason == GSSyncReason::DebugReadback))
         m->beforeCpuRead(m->dirty);
 }
@@ -1204,7 +1369,7 @@ PresentationFrame GSVulkanBackend::Present(const GSPresentationRequest &request)
     // thread waiting (its draws and uploads take the same lock) for most of every present.
     thread_local std::vector<uint8_t> snapshot;
     {
-    std::lock_guard<std::mutex> lock(m->mutex);
+    BackendLock lock(m.get());
     if (m->vram)
     {
         // Only the buffers the display circuits (or the preferred source) read need writing back;
@@ -1233,19 +1398,45 @@ PresentationFrame GSVulkanBackend::Present(const GSPresentationRequest &request)
         m->flushReason = 6;
         m->beforeCpuRead(pages.none() ? m->dirty : pages);
         m->flushReason = 7;
+        m->reportFrame();
     }
-    m->cpu.SnapshotVram(snapshot);
+    // s3recomp: the snapshot is refreshed with only the pages that changed since the last present
+    // (it always equals the CPU copy afterwards, as the full copy did), which leaves the game
+    // thread's draws waiting on this lock for much less time.
+    if (!m->vram || m->vramSize == 0u)
+    {
+        snapshot.clear();
+        m->snapValid = false;
     }
-    if (snapshot.empty())
+    else if (!m->snapValid || m->snap.size() != m->vramSize)
+    {
+        m->cpu.SnapshotVram(m->snap);
+        m->snapChanged.reset();
+        m->snapValid = !m->snap.empty();
+    }
+    else if (m->snapChanged.any())
+    {
+        forEachRun(m->snapChanged, [&](uint32_t first, uint32_t count) {
+            const size_t off = size_t(first) * kPageBytes;
+            const size_t bytes = std::min<size_t>(size_t(count) * kPageBytes, m->snap.size() - std::min(off, m->snap.size()));
+            std::memcpy(m->snap.data() + off, m->vram + off, bytes);
+        });
+        m->snapChanged.reset();
+    }
+    }
+    // Present is only called from GS::latchHostPresentationFrame, under its backend lifetime lock,
+    // so nothing changes m->snap while it is converted here.
+    const std::vector<uint8_t> &frameMemory = m->vram ? m->snap : snapshot;
+    if (frameMemory.empty())
         return {};
     thread_local GSCpuBackend presenter;
-    presenter.Initialize(snapshot.data(), static_cast<uint32_t>(snapshot.size()));
+    presenter.Initialize(const_cast<uint8_t *>(frameMemory.data()), static_cast<uint32_t>(frameMemory.size()));
     return presenter.Present(request);
 }
 
 bool GSVulkanBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 {
-    std::lock_guard<std::mutex> lock(m->mutex);
+    BackendLock lock(m.get());
     if (!m->vram)
         return false;
     if (context.frame.fbw != 0u && isRenderablePsm(context.frame.psm))
@@ -1290,7 +1481,7 @@ uint32_t GSVulkanBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxByte
 
 uint32_t GSVulkanBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
-    std::lock_guard<std::mutex> lock(m->mutex);
+    BackendLock lock(m.get());
     if (m->vram)
         m->beforeCpuRead(pagesFor(base, std::max<uint32_t>(bw, 1u), uint8_t(psm), Rect{int(x), int(y), int(x), int(y)}));
     return m->cpu.ReadVram(psm, base, bw, x, y);
@@ -1298,7 +1489,7 @@ uint32_t GSVulkanBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uin
 
 void GSVulkanBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
-    std::lock_guard<std::mutex> lock(m->mutex);
+    BackendLock lock(m.get());
     if (!m->vram)
         return;
     const PageSet pages = pagesFor(base, std::max<uint32_t>(bw, 1u), uint8_t(psm), Rect{int(x), int(y), int(x), int(y)});
@@ -1309,7 +1500,7 @@ void GSVulkanBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32
 
 void GSVulkanBackend::SnapshotVram(std::vector<uint8_t> &out) const
 {
-    std::lock_guard<std::mutex> lock(m->mutex);
+    BackendLock lock(m.get());
     if (m->vram)
         m->beforeCpuRead(m->dirty);
     m->cpu.SnapshotVram(out);

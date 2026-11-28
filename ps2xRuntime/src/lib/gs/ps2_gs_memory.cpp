@@ -1,4 +1,5 @@
 #include <array>
+#include <cstring>
 
 #include "runtime/gs/ps2_gs_memory.h"
 
@@ -392,6 +393,50 @@ namespace GSMem
     u32 ReadNull(u8* data, u32 bp, u32 bw, u32 x, u32 y)
     {
         return 0;
+    }
+
+    // s3recomp: writes n consecutive pixels of one row (x .. x+n-1 at y) from packed source data,
+    // pixel by pixel through the same Write* functions as single-pixel writes (same results), but
+    // without a call through the function table, or a division, per pixel. Returns the bytes per
+    // pixel it consumed, or 0 for formats it does not handle (24-bit and 4-bit ones), where it
+    // writes nothing.
+    u32 WriteRun(u32 psm, u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 n)
+    {
+        auto run32 = [&](auto write) {
+            for (u32 i = 0; i < n; ++i)
+            {
+                u32 v;
+                std::memcpy(&v, src + i * 4u, 4u);
+                write(data, bp, bw, x + i, y, v);
+            }
+            return 4u;
+        };
+        auto run16 = [&](auto write) {
+            for (u32 i = 0; i < n; ++i)
+            {
+                u16 v;
+                std::memcpy(&v, src + i * 2u, 2u);
+                write(data, bp, bw, x + i, y, v);
+            }
+            return 2u;
+        };
+        auto run8 = [&](auto write) {
+            for (u32 i = 0; i < n; ++i)
+                write(data, bp, bw, x + i, y, src[i]);
+            return 1u;
+        };
+        switch (psm & 0x3Fu)
+        {
+        case 0x00u: return run32(WriteCT32);  // PSMCT32
+        case 0x30u: return run32(WriteZ32);   // PSMZ32
+        case 0x02u: return run16(WriteCT16);  // PSMCT16
+        case 0x0Au: return run16(WriteCT16S); // PSMCT16S
+        case 0x32u: return run16(WriteZ16);   // PSMZ16
+        case 0x3Au: return run16(WriteZ16S);  // PSMZ16S
+        case 0x13u: return run8(WriteP8);     // PSMT8
+        case 0x1Bu: return run8(WriteP8H);    // PSMT8H
+        default: return 0u;
+        }
     }
 }
 
