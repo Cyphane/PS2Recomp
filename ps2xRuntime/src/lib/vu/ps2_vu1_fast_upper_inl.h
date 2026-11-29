@@ -399,6 +399,83 @@ namespace vu1inl
     }
 }
 
+namespace vu1inl
+{
+    // s3recomp: the exact handling of unusual FMAC lanes (VU1Fast::applyFmacDestInl with
+    // normalizeFmacExactResult), done here for the lanes the cold version could not judge, so a
+    // saturated (FLT_MAX) or overflowing lane no longer goes through the whole scalar instruction.
+    // Operands are normalized. `bits` are the lanes (movemask order) to resolve. Returns false when a
+    // lane needs the scalar code after all: a multiply-add whose float product is a denormal (the
+    // scalar code adds it with denormals-are-zero off, the vector code with it on).
+    // Per lane it writes the resolved value into res and the lane's Z/S/U/O bits into fl, and ORs the
+    // product's overflow into productSticky (for multiply-adds).
+    VU1_NOINLINE inline bool resolveExactLanes(int op, // 0 add, 1 sub, 2 mul, 3 madd, 4 msub
+                                               const float *vs, const float *right, const float *acc,
+                                               const float *product, float *res, uint32_t bits, uint32_t *fl,
+                                               uint32_t &productSticky)
+    {
+        const double maximum = static_cast<double>(3.40282346638528859811704183484516925e+38f);
+        const double minimum = static_cast<double>(1.17549435082228750796873653722224568e-38f);
+        for (uint32_t l = 0; l < 4u; ++l)
+        {
+            if (!(bits & (1u << l)))
+                continue;
+            double e;
+            if (op >= 3)
+            {
+                uint32_t pb;
+                __builtin_memcpy(&pb, &product[l], 4);
+                if ((pb & 0x7F800000u) == 0u && (pb & 0x007FFFFFu) != 0u)
+                    return false;
+                const double p = static_cast<double>(vs[l]) * static_cast<double>(right[l]);
+                const uint32_t pexp = (pb >> 23) & 0xFFu;
+                if (!(pexp != 0u && pexp != 0xFFu && (pb & 0x7FFFFFFFu) != 0x7F7FFFFFu))
+                {
+                    // the product's own flags, as fmacProductStickyInl takes them
+                    const double pm = std::fabs(p);
+                    uint32_t pf = std::signbit(p) ? 0x2u : 0u;
+                    if (pm == 0.0)
+                        pf |= 0x1u;
+                    else if (pm > maximum)
+                        pf |= 0x8u;
+                    else if (pm < minimum)
+                        pf |= 0x5u;
+                    productSticky |= pf;
+                }
+                e = op == 3 ? static_cast<double>(acc[l]) + p : static_cast<double>(acc[l]) - p;
+            }
+            else if (op == 2)
+                e = static_cast<double>(vs[l]) * static_cast<double>(right[l]);
+            else if (op == 0)
+                e = static_cast<double>(vs[l]) + static_cast<double>(right[l]);
+            else
+                e = static_cast<double>(vs[l]) - static_cast<double>(right[l]);
+            const bool negative = std::signbit(e);
+            const double magnitude = std::fabs(e);
+            uint32_t f = negative ? 0x2u : 0u;
+            uint32_t vb = negative ? 0x80000000u : 0u;
+            if (magnitude == 0.0)
+            {
+                f |= 0x1u;
+                __builtin_memcpy(&res[l], &vb, 4);
+            }
+            else if (magnitude > maximum)
+            {
+                f |= 0x8u;
+                vb |= 0x7F7FFFFFu;
+                __builtin_memcpy(&res[l], &vb, 4);
+            }
+            else if (magnitude < minimum)
+            {
+                f |= 0x5u;
+                __builtin_memcpy(&res[l], &vb, 4);
+            }
+            fl[l] = f;
+        }
+        return true;
+    }
+}
+
 // s3recomp: four-lane fast path for the common FMAC operations. It handles an instruction only when
 // every written lane gives a normal result (and, for multiply-add/subtract, a normal product), where
 // the result flags are just the signs - plus exact zeros for add/subtract, whose exact result is then
@@ -642,6 +719,7 @@ inline VU1_NOINLINE bool VU1Fast::fmacSimdCold(uint32_t instr)
     __m128i unusual;
     __m128 zeroLanes;
     __m128 signSrc;
+    __m128 productV = _mm_setzero_ps();
     uint32_t extraSticky = 0u;
     if (kind == kAdd || kind == kSub)
     {
@@ -690,9 +768,36 @@ inline VU1_NOINLINE bool VU1Fast::fmacSimdCold(uint32_t instr)
             const uint32_t productZeros = static_cast<uint32_t>(_mm_movemask_ps(productZero)) & moveMask;
             extraSticky = ((static_cast<uint32_t>(_mm_movemask_ps(product)) & moveMask) ? 0x2u : 0u) | (productZeros ? 0x1u : 0u);
         }
+        productV = product;
     }
-    if (static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(unusual))) & moveMask)
-        return false;
+    uint32_t extraMac = 0u, extraStatus = 0u;
+    if (const uint32_t ub = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(unusual))) & moveMask; ub != 0u)
+    {
+        // s3recomp: judge those lanes exactly here when it can (vu1inl::resolveExactLanes).
+        alignas(16) float vsA[4], rA[4], accA[4], pA[4], resA[4];
+        _mm_store_ps(vsA, vs);
+        _mm_store_ps(rA, right);
+        _mm_store_ps(pA, productV);
+        _mm_store_ps(resA, result);
+        if (kind == kMadd || kind == kMsub)
+            _mm_store_ps(accA, loadOperand(m_state.acc));
+        uint32_t fl[4] = {0u, 0u, 0u, 0u};
+        uint32_t productSticky = 0u;
+        const int op = kind == kAdd ? 0 : kind == kSub ? 1 : kind == kMul ? 2 : kind == kMadd ? 3 : 4;
+        if (!vu1inl::resolveExactLanes(op, vsA, rA, accA, pA, resA, ub, fl, productSticky))
+            return false;
+        const __m128 ubm = vu1inl::bitsToMask(ub);
+        const uint32_t zb = (fl[0] & 1u) | ((fl[1] & 1u) << 1) | ((fl[2] & 1u) << 2) | ((fl[3] & 1u) << 3);
+        const uint32_t sb = ((fl[0] >> 1) & 1u) | (((fl[1] >> 1) & 1u) << 1) | (((fl[2] >> 1) & 1u) << 2) | (((fl[3] >> 1) & 1u) << 3);
+        const uint32_t uBits = ((fl[0] >> 2) & 1u) | (((fl[1] >> 2) & 1u) << 1) | (((fl[2] >> 2) & 1u) << 2) | (((fl[3] >> 2) & 1u) << 3);
+        const uint32_t oBits = ((fl[0] >> 3) & 1u) | (((fl[1] >> 3) & 1u) << 1) | (((fl[2] >> 3) & 1u) << 2) | (((fl[3] >> 3) & 1u) << 3);
+        result = _mm_load_ps(resA);
+        zeroLanes = _mm_or_ps(_mm_andnot_ps(ubm, zeroLanes), vu1inl::bitsToMask(zb));
+        signSrc = _mm_or_ps(_mm_andnot_ps(ubm, signSrc), vu1inl::bitsToMask(sb));
+        extraMac = (static_cast<uint32_t>(vu1inl::kRev4[uBits]) << 8) | (static_cast<uint32_t>(vu1inl::kRev4[oBits]) << 12);
+        extraStatus = (uBits ? 0x4u : 0u) | (oBits ? 0x8u : 0u);
+        extraSticky |= productSticky;
+    }
 
     m_currentUpperInstruction = instr;
     if (dest == 0u)
@@ -704,8 +809,8 @@ inline VU1_NOINLINE bool VU1Fast::fmacSimdCold(uint32_t instr)
     const __m128 old = _mm_loadu_ps(dst);
     _mm_storeu_ps(dst, _mm_blendv_ps(old, result, _mm_castsi128_ps(laneMask)));
 
-    const uint32_t mac = static_cast<uint32_t>(vu1inl::kRev4[zeros]) | (static_cast<uint32_t>(vu1inl::kRev4[signs]) << 4);
-    const uint32_t status = (zeros ? 0x1u : 0u) | (signs ? 0x2u : 0u);
+    const uint32_t mac = static_cast<uint32_t>(vu1inl::kRev4[zeros]) | (static_cast<uint32_t>(vu1inl::kRev4[signs]) << 4) | extraMac;
+    const uint32_t status = (zeros ? 0x1u : 0u) | (signs ? 0x2u : 0u) | extraStatus;
     if (flagsAtIssue(mac, status, extraSticky))
         return true;
     FlagPipelineEntry *entry = pushFlagEntry();

@@ -879,13 +879,21 @@ static bool emitLeanBlock(std::string &o, VU1Fast &dec, const Program &p, uint32
     if (fdivGuard == 0)
         first += " if (v.m_fdiv.valid) r = std::max(r, v.m_fdiv.readyCycle);";
     emit(o, "int %s(VU1Fast &v, uint64_t budgetEnd)\n{\n", name.c_str());
+    // s3recomp: the whole entry condition first; only when it fails is the first pair's stall taken
+    // (and the condition checked again). The condition covers every stall the first pair could take
+    // (its readiness bounds are at offset 0), so when it holds there is no stall, as before.
+    emit(o, "  uint64_t b = v.m_cycle;\n");
+    emit(o, "  if (__builtin_expect(!(b + %du <= budgetEnd && !v.m_stopRequested%s%s), 0))\n  {\n", total, xgkickCond, cond.c_str());
     if (!first.empty())
     {
-        emit(o, "  { uint64_t r = v.m_cycle;%s\n", first.c_str());
-        emit(o, "    if (r > v.m_cycle) { if (r + %du > budgetEnd || v.m_stopRequested%s) return %s(v, budgetEnd); v.advanceTo(r); } }\n", total, xgkickGuard, exactName.c_str());
+        emit(o, "    { uint64_t r = v.m_cycle;%s\n", first.c_str());
+        emit(o, "      if (r > v.m_cycle) { if (r + %du > budgetEnd || v.m_stopRequested%s) return %s(v, budgetEnd); v.advanceTo(r); } }\n", total, xgkickGuard, exactName.c_str());
+        emit(o, "    b = v.m_cycle;\n");
+        emit(o, "    if (!(b + %du <= budgetEnd && !v.m_stopRequested%s%s))\n      return %s(v, budgetEnd);\n", total, xgkickCond, cond.c_str(), exactName.c_str());
     }
-    emit(o, "  const uint64_t b = v.m_cycle;\n");
-    emit(o, "  if (!(b + %du <= budgetEnd && !v.m_stopRequested%s%s))\n    return %s(v, budgetEnd);\n", total, xgkickCond, cond.c_str(), exactName.c_str());
+    else
+        emit(o, "    return %s(v, budgetEnd);\n", exactName.c_str());
+    emit(o, "  }\n");
     emit(o, "  v.commitIfDue();\n");
     // last writer of each (reg, lane) / vi in the block: its readiness is stored for later blocks
     std::vector<std::vector<std::pair<int, int>>> storeVf(n);

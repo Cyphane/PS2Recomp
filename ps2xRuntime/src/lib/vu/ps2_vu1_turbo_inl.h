@@ -209,6 +209,7 @@ VU1_FORCEINLINE void vu1TurboFmacT(VU1Fast &v, StickyT &st, uint32_t &mac, uint3
     __m128 productZero = _mm_setzero_ps();
     __m128 product = _mm_setzero_ps();
     __m128 signSrc;             // sign bits for the flags: the result's, or a cancelled sum's exact sign
+    uint32_t extraMac = 0u, extraCur = 0u; // U/O bits of lanes resolved exactly (cold version)
     if constexpr (!Cold)
     {
         // Lanes known to be fine (a plain normal value, or an expected exact zero); the rest are unusual.
@@ -310,8 +311,34 @@ VU1_FORCEINLINE void vu1TurboFmacT(VU1Fast &v, StickyT &st, uint32_t &mac, uint3
             }
         }
     }
-    if (__builtin_expect((static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(unusual))) & moveMask) != 0u, 0))
+    if (const uint32_t ub = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(unusual))) & moveMask; ub != 0u)
     {
+        // s3recomp: judge those lanes exactly here (resolveExactLanes) when it can.
+        alignas(16) float vsA[4], rA[4], accA[4], pA[4], resA[4];
+        _mm_store_ps(vsA, vs);
+        _mm_store_ps(rA, right);
+        _mm_store_ps(pA, product);
+        _mm_store_ps(resA, result);
+        if constexpr (info.kind == kMadd || info.kind == kMsub)
+            _mm_store_ps(accA, load(s.acc));
+        uint32_t fl[4] = {0u, 0u, 0u, 0u};
+        uint32_t productSticky = 0u;
+        if (vu1inl::resolveExactLanes(info.kind == kAdd ? 0 : info.kind == kSub ? 1 : info.kind == kMul ? 2 : info.kind == kMadd ? 3 : 4, vsA, rA, accA, pA, resA, ub, fl, productSticky))
+        {
+            const __m128i ubm = _mm_castps_si128(vu1inl::bitsToMask(ub));
+            const uint32_t zb = (fl[0] & 1u) | ((fl[1] & 1u) << 1) | ((fl[2] & 1u) << 2) | ((fl[3] & 1u) << 3);
+            const uint32_t sb = ((fl[0] >> 1) & 1u) | (((fl[1] >> 1) & 1u) << 1) | (((fl[2] >> 1) & 1u) << 2) | (((fl[3] >> 1) & 1u) << 3);
+            const uint32_t uBits = ((fl[0] >> 2) & 1u) | (((fl[1] >> 2) & 1u) << 1) | (((fl[2] >> 2) & 1u) << 2) | (((fl[3] >> 2) & 1u) << 3);
+            const uint32_t oBits = ((fl[0] >> 3) & 1u) | (((fl[1] >> 3) & 1u) << 1) | (((fl[2] >> 3) & 1u) << 2) | (((fl[3] >> 3) & 1u) << 3);
+            result = _mm_load_ps(resA);
+            zeroLanes = _mm_or_ps(_mm_andnot_ps(_mm_castsi128_ps(ubm), zeroLanes), vu1inl::bitsToMask(zb));
+            signSrc = _mm_or_ps(_mm_andnot_ps(_mm_castsi128_ps(ubm), signSrc), vu1inl::bitsToMask(sb));
+            extraMac = (static_cast<uint32_t>(vu1inl::kRev4[uBits]) << 8) | (static_cast<uint32_t>(vu1inl::kRev4[oBits]) << 12);
+            extraCur = (uBits ? 0x4u : 0u) | (oBits ? 0x8u : 0u);
+            st.slow |= extraCur | productSticky;
+        }
+        else
+        {
         v.turboUpperSlow(I);
         if (v.m_capValid)
         {
@@ -322,6 +349,7 @@ VU1_FORCEINLINE void vu1TurboFmacT(VU1Fast &v, StickyT &st, uint32_t &mac, uint3
                 cur = v.m_capStatus & 0xFu;
         }
         return;
+        }
     }
     }
     float *dst = special ? s.acc : s.vf[fd];
@@ -360,9 +388,9 @@ VU1_FORCEINLINE void vu1TurboFmacT(VU1Fast &v, StickyT &st, uint32_t &mac, uint3
         const uint32_t zeros = static_cast<uint32_t>(_mm_movemask_ps(zeroLanes)) & moveMask;
         const uint32_t signs = static_cast<uint32_t>(_mm_movemask_ps(signSrc)) & moveMask;
         if constexpr (WantMac)
-            mac = static_cast<uint32_t>(vu1inl::kRev4[zeros]) | (static_cast<uint32_t>(vu1inl::kRev4[signs]) << 4);
+            mac = static_cast<uint32_t>(vu1inl::kRev4[zeros]) | (static_cast<uint32_t>(vu1inl::kRev4[signs]) << 4) | (Cold ? extraMac : 0u);
         if constexpr (WantCur)
-            cur = (zeros ? 0x1u : 0u) | (signs ? 0x2u : 0u);
+            cur = (zeros ? 0x1u : 0u) | (signs ? 0x2u : 0u) | (Cold ? extraCur : 0u);
     }
 }
 

@@ -524,7 +524,7 @@ VU1_FORCEINLINE void VU1Fast::execLowerInl(uint32_t instr, uint8_t *vuData, uint
                 }
                 uint32_t ignoredFlags = 0u;
                 result = normalizeResult(result, ignoredFlags);
-                queueQ(result, 7u, statusDi);
+                queueQNormalized(result, 7u, statusDi);
                 return;
             }
             case 0x39: // SQRT
@@ -555,7 +555,7 @@ VU1_FORCEINLINE void VU1Fast::execLowerInl(uint32_t instr, uint8_t *vuData, uint
                 }
                 uint32_t ignoredFlags = 0u;
                 result = normalizeResult(result, ignoredFlags);
-                queueQ(result, 13u, statusDi);
+                queueQNormalized(result, 13u, statusDi);
                 return;
             }
             case 0x3B: // WAITQ

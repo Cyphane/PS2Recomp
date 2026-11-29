@@ -541,6 +541,15 @@ public: // generated VU1 code accesses the core directly
         m_fdiv.value = value;
         m_fdiv.statusDi = statusDi & 0x30u;
     }
+    // s3recomp: the same for a value DIV/RSQRT already normalized (normalizeResult is idempotent).
+    VU1_HOT_INLINE void queueQNormalized(float value, uint32_t latency, uint32_t statusDi)
+    {
+        m_fdiv.valid = true;
+        m_fdiv.readyCycle = m_cycle + latency;
+        m_nextCommit = m_nextCommit < m_fdiv.readyCycle ? m_nextCommit : m_fdiv.readyCycle;
+        m_fdiv.value = value;
+        m_fdiv.statusDi = statusDi & 0x30u;
+    }
     void queueP(float value, uint32_t latency);
     // The interpreter commits a store at the next cycle boundary, before PATH1 reads VU memory for
     // that boundary and before any later instruction can load it, so writing now is equivalent.
