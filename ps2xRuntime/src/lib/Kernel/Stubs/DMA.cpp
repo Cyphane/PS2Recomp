@@ -5,6 +5,7 @@ namespace s3gfx
     void setNoSyncOnProcess(bool on);
     void externalSyncPoint();
     void countStub(int id);
+    bool aheadEnabled();
 }
 namespace
 {
@@ -205,7 +206,17 @@ namespace ps2_stubs
         mem.writeIORegister(channelBase + 0x20u, qwc & 0xFFFFu);
         mem.writeIORegister(channelBase + 0x10u, madr);
         mem.writeIORegister(channelBase + 0x00u, 0x00000100u | tie); // STR=1, normal mode, DIR=0 (to memory)
-        mem.processPendingTransfers();
+        if (s3gfx::aheadEnabled())
+        {
+            // s3recomp: a receive into RAM (fromSPR/fromIPU) does not depend on the graphics worker,
+            // so with PS2X_GFX_AHEAD it no longer waits for it (the game does one per frame).
+            AsyncKick asyncKick;
+            mem.processPendingTransfers();
+        }
+        else
+        {
+            mem.processPendingTransfers();
+        }
         {
             std::lock_guard<std::mutex> lock(g_dmaStubMutex);
             g_dmaPendingPolls[channelBase] = 1;

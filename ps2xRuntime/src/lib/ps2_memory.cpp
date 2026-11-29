@@ -16,6 +16,7 @@
 #include <thread>
 #include <deque>
 #include <condition_variable>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,8 @@ namespace s3gsq
 {
     void drain();   // ps2_runtime.cpp: wait for the GS thread's queue to empty
     bool pending();
+    bool active();
+    void enqueueTask(std::function<void()> fn);
 }
 
 namespace s3timers
@@ -49,6 +52,7 @@ namespace s3prof
 namespace s3ff
 {
     void checkFrame(uint64_t disp); // ps2_runtime.cpp
+    extern std::atomic<bool> active;
 }
 
 namespace s3gfx
@@ -77,6 +81,8 @@ namespace s3gfx
         bool vpuStatSet = false;
         uint64_t doneNs = 0;  // when the worker finished it
         bool early = false;   // its DMA completion was applied at kick time (earlyCompletion)
+        bool isTask = false;  // s3recomp: a deferred frame-end stub (PS2X_GFX_AHEAD), no DMA
+        std::function<void()> task;
     };
 
     thread_local Job *t_job = nullptr;           // worker: job being processed
@@ -217,15 +223,27 @@ namespace s3gfx
                 g_queue.pop_front();
             }
             const uint64_t start = nowNs();
-            t_job = &job;
-            try
+            if (job.isTask)
             {
-                g_mem->processPendingTransfers(); // processes t_job (see PS2Memory::processPendingTransfers)
+                // In order with the packets this worker has handed on: on the GS thread if it is on.
+                if (s3gsq::active())
+                    s3gsq::enqueueTask(std::move(job.task));
+                else
+                    job.task();
+                job.task = nullptr;
             }
-            catch (...)
+            else
             {
+                t_job = &job;
+                try
+                {
+                    g_mem->processPendingTransfers(); // processes t_job (see PS2Memory::processPendingTransfers)
+                }
+                catch (...)
+                {
+                }
+                t_job = nullptr;
             }
-            t_job = nullptr;
             workerBusyNs.fetch_add(nowNs() - start, std::memory_order_relaxed);
             job.chunks.clear();
             job.doneNs = nowNs();
@@ -294,6 +312,8 @@ namespace s3gfx
         const uint64_t now = nowNs();
         for (Job &job : done)
         {
+            if (job.isTask)
+                continue;
             const uint64_t latencyUs = (now - job.doneNs) / 1000u;
             if (!job.early)
                 stat[2].fetch_add(1, std::memory_order_relaxed);
@@ -374,10 +394,143 @@ namespace s3gfx
         sync(5);
         s3gsq::drain(); // the stubs read or change GS state directly
     }
+    // s3recomp: one frame ahead (PS2X_GFX_AHEAD, on by default with the worker and early completion;
+    // =0 turns it off). The swap-buffers stub used to wait for the worker and the GS thread to finish
+    // the whole frame before changing the display and draw registers, so the EE never ran the next
+    // frame's game code while VU1 drew the last one. Now the stub's GS side is queued as a task behind
+    // the frame's packets (worker, then GS thread), and the EE only waits for the previous frame's
+    // task: VU1/GS may be at most one frame behind. Whatever the EE reads that depends on that work
+    // (GS registers, VU1 memory, downloads, other GS library calls) still syncs fully first.
+    std::atomic<uint64_t> aheadFrames{0}, aheadWaits{0}, aheadWaitNs{0};
+    static std::atomic<uint64_t> g_markerDone{0}; // last frame-end task that has run
+    static uint64_t g_markerIssued = 0;           // EE: last frame-end task queued
+    static std::mutex g_markerMutex;
+    static std::condition_variable g_markerCv;
+    bool aheadEnabled()
+    {
+        static const bool on = [] {
+            const char *v = std::getenv("PS2X_GFX_AHEAD");
+            return !(v && v[0] == '0');
+        }();
+        // Fast-forward decides per frame whether to draw, which needs the worker caught up.
+        return on && earlyCompletion() && !s3ff::active.load(std::memory_order_acquire);
+    }
+    // EE: run fn on the worker (or the GS thread when it is on) after everything kicked so far.
+    static void queueOrdered(std::function<void()> fn)
+    {
+        if (!g_started)
+        {
+            g_started = true;
+            std::thread(workerMain).detach();
+        }
+        Job job;
+        job.isTask = true;
+        job.task = std::move(fn);
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_queue.push_back(std::move(job));
+            g_outstanding.fetch_add(1, std::memory_order_acq_rel);
+        }
+        g_workCv.notify_one();
+    }
+    // EE: queue a frame-end stub's GS side; false = not deferred (the caller syncs and runs it).
+    bool deferFrameEnd(std::function<void()> fn)
+    {
+        if (t_onWorker || !aheadEnabled())
+            return false;
+        if (g_markerDone.load(std::memory_order_acquire) < g_markerIssued)
+        {
+            const uint64_t start = nowNs();
+            const uint64_t want = g_markerIssued;
+            spinUntil([want] { return g_markerDone.load(std::memory_order_acquire) >= want; });
+            {
+                std::unique_lock<std::mutex> lock(g_markerMutex);
+                g_markerCv.wait(lock, [want] { return g_markerDone.load(std::memory_order_acquire) >= want; });
+            }
+            aheadWaits.fetch_add(1, std::memory_order_relaxed);
+            aheadWaitNs.fetch_add(nowNs() - start, std::memory_order_relaxed);
+        }
+        pollFromEe();
+        const uint64_t seq = ++g_markerIssued;
+        queueOrdered([fn = std::move(fn), seq]() {
+            fn();
+            {
+                std::lock_guard<std::mutex> lock(g_markerMutex);
+                g_markerDone.store(seq, std::memory_order_release);
+            }
+            g_markerCv.notify_all();
+        });
+        aheadFrames.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    // EE: the display registers (PMODE, SMODE2, DISPFB1/2, DISPLAY1/2, BGCOLOR). Suikoden III flips
+    // buffers itself in its vblank handler by writing DISPFB1/DISPLAY1. With PS2X_GFX_AHEAD those
+    // writes (and the swap stub's) are queued in order behind the packets kicked before them, so a
+    // buffer is shown only once the frame drawn into it is finished; the EE reads its own latest
+    // values from a shadow copy without waiting. Returns false when not handled here.
+    static uint64_t g_dispShadow[16];
+    static uint32_t g_dispValid = 0;
+    static inline int dispIndex(uint32_t regOff)
+    {
+        switch (regOff)
+        {
+        case 0x00: case 0x20: case 0x70: case 0x80: case 0x90: case 0xA0: case 0xE0:
+            return static_cast<int>(regOff >> 4);
+        default:
+            return -1;
+        }
+    }
+    static void gsRegSync(uint32_t address);
+    static bool displayReg(uint32_t address, uint64_t *reg, bool write, bool wide, uint64_t value, uint64_t &out)
+    {
+        if (t_onWorker || !reg)
+            return false;
+        const int di = dispIndex((address - PS2_GS_PRIV_REG_BASE) & ~0x7u);
+        if (di < 0)
+            return false;
+        if (!aheadEnabled())
+        {
+            g_dispValid = 0;
+            return false;
+        }
+        const uint32_t bit = 1u << di;
+        const uint32_t shift = (address & 7u) * 8u;
+        if (!(g_dispValid & bit))
+        {
+            if (!(write && wide))
+            {
+                gsRegSync(address); // runs anything queued, so the register is current
+                g_dispShadow[di] = *reg;
+            }
+            g_dispValid |= bit;
+        }
+        if (!write)
+        {
+            out = wide ? g_dispShadow[di] : ((g_dispShadow[di] >> shift) & 0xFFFFFFFFull);
+            return true;
+        }
+        if (wide)
+            g_dispShadow[di] = value;
+        else
+            g_dispShadow[di] = (g_dispShadow[di] & ~(0xFFFFFFFFull << shift)) | ((value & 0xFFFFFFFFull) << shift);
+        const uint64_t v = g_dispShadow[di];
+        queueOrdered([reg, v]() { *reg = v; });
+        return true;
+    }
+    // EE: the swap stub queued writes of these registers (see deferFrameEnd).
+    void dispShadowSet(uint32_t regOff, uint64_t value)
+    {
+        const int di = dispIndex(regOff);
+        if (di < 0 || !aheadEnabled())
+            return;
+        g_dispShadow[di] = value;
+        g_dispValid |= 1u << di;
+    }
     std::atomic<uint64_t> stubCalls[8]{}; // see the [gfx] log line
     void countStub(int id) { stubCalls[id & 7].fetch_add(1, std::memory_order_relaxed); }
     std::atomic<uint64_t> gsRegWaits[0x110]{}; // by (offset >> 4), for the log
-    static inline void gsRegSync(uint32_t address)
+    static void gsRegSync(uint32_t address)
     {
         const uint64_t before = syncs.load(std::memory_order_relaxed);
         sync(3); // the worker may still be handing packets to the GS thread
@@ -1189,6 +1342,8 @@ uint32_t PS2Memory::read32(uint32_t address)
     {
         if (((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) == kGsCsrRegOffset)
             s3gfx::stat[5].fetch_add(1, std::memory_order_relaxed);
+        if (uint64_t v = 0; s3gfx::displayReg(address, gsRegPtr(gs_regs, address), false, false, 0, v))
+            return static_cast<uint32_t>(v);
         if (((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) != kGsCsrRegOffset)
             s3gfx::gsRegSync(address); // CSR is updated atomically by the GS, as on hardware
         uint32_t off = address & 7;
@@ -1242,6 +1397,8 @@ uint64_t PS2Memory::read64(uint32_t address)
     {
         if (((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) == kGsCsrRegOffset)
             s3gfx::stat[5].fetch_add(1, std::memory_order_relaxed);
+        if (uint64_t v = 0; s3gfx::displayReg(address, gsRegPtr(gs_regs, address), false, true, 0, v))
+            return v;
         if (((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) != kGsCsrRegOffset)
             s3gfx::gsRegSync(address); // CSR is updated atomically by the GS, as on hardware
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
@@ -1416,6 +1573,8 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
+        if (uint64_t v = 0; s3gfx::displayReg(address, gsRegPtr(gs_regs, address), true, false, value, v))
+            return;
         if (((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) != kGsCsrRegOffset)
             s3gfx::gsRegSync(address); // CSR updates are atomic and need no wait
         uint32_t off = address & 7;
@@ -1478,6 +1637,8 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
 
     if (isGsPrivReg(address))
     {
+        if (uint64_t v = 0; s3gfx::displayReg(address, gsRegPtr(gs_regs, address), true, true, value, v))
+            return;
         if (((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) != kGsCsrRegOffset)
             s3gfx::gsRegSync(address); // CSR updates are atomic and need no wait
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;

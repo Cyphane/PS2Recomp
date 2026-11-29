@@ -1,5 +1,6 @@
 #include "Common.h"
-namespace s3gfx { void externalSyncPoint(); void countStub(int id); }
+#include <functional>
+namespace s3gfx { void externalSyncPoint(); void countStub(int id); bool deferFrameEnd(std::function<void()> fn); void dispShadowSet(uint32_t regOff, uint64_t value); }
 namespace s3gsq { void drain(); }
 #include "GS.h"
 #include "ps2_log.h"
@@ -1216,18 +1217,17 @@ namespace ps2_stubs
     void sceGsSwapDBuffDc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         s3gfx::countStub(2);
-        s3gfx::externalSyncPoint();
         const uint32_t envAddr = getRegU32(ctx, 4);
         const uint32_t which = getRegU32(ctx, 5) & 1u;
 
         GsDBuffDcMem db{};
         if (!runtime || !readGsDBuffDc(rdram, envAddr, db))
         {
+            s3gfx::externalSyncPoint();
             setReturnS32(ctx, -1);
             return;
         }
 
-        applyGsDispEnv(runtime, db.disp[which]);
         static uint32_t s_swapDbuffLogCount = 0u;
         if (s_swapDbuffLogCount < 32u)
         {
@@ -1247,27 +1247,52 @@ namespace ps2_stubs
             });
             ++s_swapDbuffLogCount;
         }
-        if (which == 0u)
-        {
-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw01), 8u);
-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw02), 8u);
-            if (hasSeededGsClearPacket(db.clear0))
+
+        // s3recomp: the GS side of the swap (display registers, the next frame's draw registers and
+        // clear). With the graphics worker and PS2X_GFX_AHEAD it runs later, in order behind this
+        // frame's packets, and the EE goes on with the next frame; the return value only depends on
+        // `which`. Otherwise it runs here once the worker and the GS thread have caught up.
+        auto apply = [runtime, db, which]() {
+            applyGsDispEnv(runtime, db.disp[which]);
+            if (which == 0u)
             {
-                const uint32_t clearContext = static_cast<uint32_t>((db.clear0.prim.value >> 9) & 0x1u);
-                runtime->gs().clearFramebufferContext(clearContext, static_cast<uint32_t>(db.clear0.rgbaq.value));
+                applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw01), 8u);
+                applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw02), 8u);
+                if (hasSeededGsClearPacket(db.clear0))
+                {
+                    const uint32_t clearContext = static_cast<uint32_t>((db.clear0.prim.value >> 9) & 0x1u);
+                    runtime->gs().clearFramebufferContext(clearContext, static_cast<uint32_t>(db.clear0.rgbaq.value));
+                }
+                applyGsClearPacket(runtime, db.clear0);
             }
-            applyGsClearPacket(runtime, db.clear0);
+            else
+            {
+                applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw11), 8u);
+                applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw12), 8u);
+                if (hasSeededGsClearPacket(db.clear1))
+                {
+                    const uint32_t clearContext = static_cast<uint32_t>((db.clear1.prim.value >> 9) & 0x1u);
+                    runtime->gs().clearFramebufferContext(clearContext, static_cast<uint32_t>(db.clear1.rgbaq.value));
+                }
+                applyGsClearPacket(runtime, db.clear1);
+            }
+        };
+        if (s3gfx::deferFrameEnd(apply))
+        {
+            // What the EE reads back of the display registers from now on (see s3gfx::displayReg).
+            const GsDispEnvMem &env = db.disp[which];
+            s3gfx::dispShadowSet(0x00, static_cast<uint64_t>(env.pmode));
+            s3gfx::dispShadowSet(0x20, static_cast<uint64_t>(env.smode2));
+            s3gfx::dispShadowSet(0x70, static_cast<uint64_t>(env.dispfb));
+            s3gfx::dispShadowSet(0x80, static_cast<uint64_t>(env.display));
+            s3gfx::dispShadowSet(0x90, static_cast<uint64_t>(env.dispfb));
+            s3gfx::dispShadowSet(0xA0, static_cast<uint64_t>(env.display));
+            s3gfx::dispShadowSet(0xE0, static_cast<uint64_t>(env.bgcolor));
         }
         else
         {
-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw11), 8u);
-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw12), 8u);
-            if (hasSeededGsClearPacket(db.clear1))
-            {
-                const uint32_t clearContext = static_cast<uint32_t>((db.clear1.prim.value >> 9) & 0x1u);
-                runtime->gs().clearFramebufferContext(clearContext, static_cast<uint32_t>(db.clear1.rgbaq.value));
-            }
-            applyGsClearPacket(runtime, db.clear1);
+            s3gfx::externalSyncPoint();
+            apply();
         }
 
         setReturnS32(ctx, static_cast<int32_t>(which ^ 1u));

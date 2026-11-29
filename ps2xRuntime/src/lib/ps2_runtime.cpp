@@ -455,6 +455,7 @@ namespace s3vu1
 namespace s3gfx
 {
     extern std::atomic<uint64_t> kickNs, overlapNs, syncs, syncReason[6], workerBusyNs, syncWaitNs, gsRegWaits[0x110], stat[16], stubCalls[8];
+    extern std::atomic<uint64_t> aheadFrames, aheadWaits, aheadWaitNs; // s3recomp: PS2X_GFX_AHEAD
     extern void (*g_wakeEe)();
     extern uint32_t (*g_captureFbrst)();
     extern void (*g_applyVpuStat)(uint32_t);
@@ -480,7 +481,14 @@ namespace s3gsq
     {
         std::mutex g_mutex;
         std::condition_variable g_workCv, g_idleCv;
-        std::deque<std::vector<uint8_t>> g_queue;
+        // s3recomp: an item is a GIF packet or, for the frame-end stubs deferred by the graphics
+        // worker (PS2X_GFX_AHEAD), a task run in order with the packets.
+        struct Item
+        {
+            std::vector<uint8_t> data;
+            std::function<void()> task;
+        };
+        std::deque<Item> g_queue;
         std::vector<std::vector<uint8_t>> g_pool;
         std::atomic<uint64_t> g_submitted{0}, g_completed{0};
         std::atomic<bool> g_workerSleeping{false};
@@ -499,7 +507,7 @@ namespace s3gsq
                 for (uint32_t n = 0; n < 20000u && g_completed.load(std::memory_order_acquire) == g_submitted.load(std::memory_order_acquire); ++n)
                     if ((n & 255u) == 255u)
                         std::this_thread::yield();
-                std::vector<uint8_t> packet;
+                Item item;
                 {
                     std::unique_lock<std::mutex> lock(g_mutex);
                     if (g_queue.empty())
@@ -508,14 +516,17 @@ namespace s3gsq
                         g_workCv.wait(lock, [] { return !g_queue.empty(); });
                         g_workerSleeping.store(false, std::memory_order_release);
                     }
-                    packet = std::move(g_queue.front());
+                    item = std::move(g_queue.front());
                     g_queue.pop_front();
                 }
-                g_process(packet.data(), static_cast<uint32_t>(packet.size()));
+                if (item.task)
+                    item.task();
+                else
+                    g_process(item.data.data(), static_cast<uint32_t>(item.data.size()));
                 {
                     std::lock_guard<std::mutex> lock(g_mutex);
-                    if (g_pool.size() < 256u)
-                        g_pool.push_back(std::move(packet));
+                    if (!item.task && g_pool.size() < 256u)
+                        g_pool.push_back(std::move(item.data));
                     g_completed.fetch_add(1, std::memory_order_acq_rel);
                 }
                 g_idleCv.notify_all();
@@ -544,7 +555,7 @@ namespace s3gsq
         g_process = std::move(fn);
     }
 
-    void enqueue(const uint8_t *data, uint32_t size)
+    static void start()
     {
         if (!g_started.load(std::memory_order_acquire))
         {
@@ -552,6 +563,24 @@ namespace s3gsq
             std::fprintf(stderr, "[gs] GS thread on (PS2X_GS_THREAD=0 to turn off)\n");
             std::thread(workerMain).detach();
         }
+    }
+
+    // s3recomp: runs fn on the GS thread after every packet queued so far.
+    void enqueueTask(std::function<void()> fn)
+    {
+        start();
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_queue.push_back(Item{{}, std::move(fn)});
+            g_submitted.fetch_add(1, std::memory_order_acq_rel);
+        }
+        if (g_workerSleeping.load(std::memory_order_acquire))
+            g_workCv.notify_one();
+    }
+
+    void enqueue(const uint8_t *data, uint32_t size)
+    {
+        start();
         std::vector<uint8_t> packet;
         {
             std::lock_guard<std::mutex> lock(g_mutex);
@@ -564,7 +593,7 @@ namespace s3gsq
         packet.assign(data, data + size);
         {
             std::lock_guard<std::mutex> lock(g_mutex);
-            g_queue.push_back(std::move(packet));
+            g_queue.push_back(Item{std::move(packet), {}});
             g_submitted.fetch_add(1, std::memory_order_acq_rel);
         }
         if (g_workerSleeping.load(std::memory_order_acquire))
@@ -634,7 +663,11 @@ namespace s3ff
     {
         if (disp == s_lastDisp)
             return;
-        s3gsq::drain(); // packets of the finished frame use its own skip setting
+        // s3recomp: packets of the finished frame use its own skip setting. Only fast-forward skips
+        // drawing; otherwise there is nothing to keep apart, and with PS2X_GFX_AHEAD the display
+        // registers change on the GS thread, so draining here would make the EE wait every frame.
+        if (active.load(std::memory_order_acquire) || skipDraw.load(std::memory_order_acquire))
+            s3gsq::drain();
         s_lastDisp = disp;
         s_lastFrameNs.store(nowNs(), std::memory_order_relaxed);
         shownFrameDrawn.store(!skipDraw.load(std::memory_order_relaxed), std::memory_order_release);
@@ -3226,6 +3259,14 @@ void PS2Runtime::run()
                                 gsWaits += " " + std::to_string(r << 4) + ":" + std::to_string(n);
                         if (!gsWaits.empty())
                             std::fprintf(stderr, "[gfx] waits by GS register offset:%s\n", gsWaits.c_str());
+                        {
+                            static uint64_t lastAf = 0, lastAw = 0, lastAwNs = 0;
+                            const uint64_t af = s3gfx::aheadFrames.load(), aw = s3gfx::aheadWaits.load(), awNs = s3gfx::aheadWaitNs.load();
+                            if (af != lastAf)
+                                std::fprintf(stderr, "[gfx] ahead: frame ends deferred=%.0f/s waits for the previous frame=%.0f/s (%.0f%% of the time)\n",
+                                             double(af - lastAf) / ls, double(aw - lastAw) / ls, 100.0 * double(awNs - lastAwNs) / lw);
+                            lastAf = af; lastAw = aw; lastAwNs = awNs;
+                        }
                     }
                     logVuCycles = vuCycles;
                     logVuNative = vuNative;
