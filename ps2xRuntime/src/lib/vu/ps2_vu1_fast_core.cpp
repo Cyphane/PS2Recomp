@@ -1,4 +1,5 @@
 #include <map>
+#include <mutex>
 #include <xmmintrin.h>
 #include <vector>
 #include <chrono>
@@ -110,33 +111,7 @@ void VU1Fast::reset()
 }
 
 
-float VU1Fast::normalizeResult(float value, uint32_t &laneFlags) const
-{
-    uint32_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    const uint32_t sign = bits & 0x80000000u;
-    const uint32_t magnitude = bits & 0x7FFFFFFFu;
-    const uint32_t exponent = (bits >> 23) & 0xFFu;
-
-    laneFlags = sign != 0u ? 0x2u : 0u;
-    if (magnitude == 0u)
-    {
-        laneFlags |= 0x1u;
-    }
-    else if (exponent == 0u)
-    {
-        laneFlags |= 0x5u;
-        bits = sign;
-    }
-    else if (exponent == 0xFFu)
-    {
-        laneFlags |= 0x8u;
-        bits = sign | 0x7F7FFFFFu;
-    }
-
-    std::memcpy(&value, &bits, sizeof(value));
-    return value;
-}
+// s3recomp: normalizeResult and queueQ are inline in ps2_vu1_fast.h
 
 
 
@@ -597,16 +572,6 @@ void VU1Fast::queueFcset(uint32_t clip)
     entry->writesClip = true;
 }
 
-void VU1Fast::queueQ(float value, uint32_t latency, uint32_t statusDi)
-{
-    uint32_t ignoredFlags = 0u;
-    value = normalizeResult(value, ignoredFlags);
-    m_fdiv.valid = true;
-    m_fdiv.readyCycle = m_cycle + latency;
-    m_nextCommit = std::min(m_nextCommit, m_fdiv.readyCycle);
-    m_fdiv.value = value;
-    m_fdiv.statusDi = statusDi & 0x30u;
-}
 
 void VU1Fast::queueP(float value, uint32_t latency)
 {
@@ -744,13 +709,26 @@ void VU1Fast::commitReadyPipelines()
 
 void VU1Fast::progressXgkick()
 {
+    progressXgkickCycles(1u);
+}
+
+// s3recomp: PATH1 over `cycles` cycles in which nothing else happens (no commits, no instructions):
+// the same copies, tags and end of packet as that many progressXgkick calls, one credit per cycle.
+void VU1Fast::progressXgkickCycles(uint64_t cycles)
+{
     if (!m_xgkick.active || !m_activeVuData || m_activeVuDataSize == 0u)
         return;
 
-    ++m_xgkick.cycleCredit;
-    while (m_xgkick.active && m_xgkick.cycleCredit >= 2u)
+    uint64_t credit = static_cast<uint64_t>(m_xgkick.cycleCredit) + cycles;
+    struct CreditStore
     {
-        m_xgkick.cycleCredit -= 2u;
+        uint64_t &credit;
+        uint32_t &out;
+        ~CreditStore() { out = static_cast<uint32_t>(std::min<uint64_t>(credit, 0xFFFFFFFFull)); }
+    } store{credit, m_xgkick.cycleCredit};
+    while (m_xgkick.active && credit >= 2u)
+    {
+        credit -= 2u;
         if (m_xgkick.copiedBytes > XgkickPipeline::kBufferSize - 16u)
         {
             reportReservedInstruction(false, 0xFFFFFFFBu);
@@ -859,6 +837,20 @@ void VU1Fast::advanceTo(uint64_t targetCycle)
     {
         if (m_xgkick.active)
         {
+            // s3recomp: the cycles before the next pipeline commit (and before the target) commit
+            // nothing (commitReadyPipelines returns at once below m_nextCommit) and run no
+            // instruction, and flag commits don't touch VU memory, so only PATH1 moves: run them
+            // together, then the commit cycle itself as before.
+            const uint64_t stop = std::min(targetCycle, m_nextCommit);
+            if (stop > m_cycle + 1u)
+            {
+                const uint64_t n = stop - 1u - m_cycle;
+                m_cycle += n;
+                m_state.cycles = m_cycle;
+                commitFlags(m_cycle);
+                progressXgkickCycles(n);
+                continue;
+            }
             advanceOneCycle();
             continue;
         }
@@ -1563,9 +1555,12 @@ VU1Fast::DecodedInstructionPair VU1Fast::decodeInstructionPair(const uint8_t *vu
 void VU1Fast::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize,
                                              const PS2Memory *memory, uint64_t generation)
 {
-    const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
-    for (uint32_t i = 0; i < pairCount; ++i)
-        m_decodedCodeCache[i] = decodeInstructionPair(vuCode, i * 8u);
+    // s3recomp: lazy, see m_decodedEpoch; pairs are decoded on first use in this generation.
+    if (++m_decodedEpoch == 0u)
+    {
+        m_decodedEpochOf.fill(0u);
+        m_decodedEpoch = 1u;
+    }
 
     m_cachedVuCode = vuCode;
     m_cachedMemory = memory;
@@ -1596,8 +1591,13 @@ const VU1Fast::DecodedInstructionPair &VU1Fast::getDecodedInstructionPairForPc(
         rebuildDecodedCodeCache(vuCode, codeSize, memory, generation);
     }
     const uint32_t pairIndex = pc / 8u;
-    if (pairIndex >= kMaxDecodedPairs)
+    if (pairIndex >= kMaxDecodedPairs || pairIndex >= codeSize / 8u)
         { m_uncachedPair = decodeInstructionPair(vuCode, pc); return m_uncachedPair; }
+    if (m_decodedEpochOf[pairIndex] != m_decodedEpoch)
+    {
+        m_decodedCodeCache[pairIndex] = decodeInstructionPair(vuCode, pairIndex * 8u);
+        m_decodedEpochOf[pairIndex] = m_decodedEpoch;
+    }
     return m_decodedCodeCache[pairIndex];
 }
 
@@ -1824,21 +1824,81 @@ VU1CompiledFn VU1Fast::compiledFor(const uint8_t *vuCode, uint32_t codeSize, PS2
     const uint64_t generation = memory ? memory->getVU1CodeGeneration() : 0u;
     if (!memory || generation != m_residentGeneration || vuCode != m_residentCode)
     {
-        // VU1 code memory changed: work out which compiled programs are resident.
-        m_residentFn.fill(nullptr);
-        for (const VU1CompiledRegion &r : compiledRegions())
+        // VU1 code memory changed: which compiled programs are resident is worked out lazily, per
+        // pc, the first time it is asked (resolveResident), instead of hashing every program now.
+        if (++m_residentEpoch == 0u)
         {
-            if (r.addr + r.size > codeSize || r.size == 0u)
-                continue;
-            if (vu1RegionHash(vuCode + r.addr, r.size) != r.hash)
-                continue;
-            for (uint32_t p = r.addr >> 3; p < (r.addr + r.size) >> 3; ++p)
-                m_residentFn[p] = r.fn;
+            m_residentEpochOf.fill(0u);
+            std::fill(m_regionEpoch.begin(), m_regionEpoch.end(), 0u);
+            m_residentEpoch = 1u;
         }
         m_residentGeneration = generation;
         m_residentCode = vuCode;
     }
-    return m_residentFn[(pc >> 3) & 2047u];
+    const uint32_t pair = (pc >> 3) & 2047u;
+    if (m_residentEpochOf[pair] != m_residentEpoch)
+        resolveResident(vuCode, codeSize, pair);
+    return m_residentFn[pair];
+}
+
+// s3recomp: the compiled program for one pair, as the old eager table had it: of the programs that
+// cover the pair and whose code hash matches, the last registered one. Each program's hash is
+// checked at most once per code generation; the programs covering each pair are indexed once.
+namespace
+{
+    struct ResidentIndex
+    {
+        size_t regionCount = ~size_t(0);
+        uint32_t codeSize = 0u;
+        std::array<std::vector<uint32_t>, 2048> byPair; // region indices in registration order
+    };
+    ResidentIndex &residentIndex()
+    {
+        static ResidentIndex index;
+        return index;
+    }
+}
+
+void VU1Fast::resolveResident(const uint8_t *vuCode, uint32_t codeSize, uint32_t pair)
+{
+    const std::vector<VU1CompiledRegion> &regions = compiledRegions();
+    ResidentIndex &index = residentIndex();
+    static std::mutex indexMutex; // rare (once per pair and code generation); cores on other threads
+    std::lock_guard<std::mutex> lock(indexMutex);
+    if (index.regionCount != regions.size() || index.codeSize != codeSize)
+    {
+        for (auto &list : index.byPair)
+            list.clear();
+        for (uint32_t i = 0; i < regions.size(); ++i)
+        {
+            const VU1CompiledRegion &r = regions[i];
+            if (r.addr + r.size > codeSize || r.size == 0u)
+                continue;
+            for (uint32_t p = r.addr >> 3; p < (r.addr + r.size) >> 3 && p < 2048u; ++p)
+                index.byPair[p].push_back(i);
+        }
+        index.regionCount = regions.size();
+        index.codeSize = codeSize;
+    }
+    if (m_regionEpoch.size() != regions.size())
+    {
+        m_regionEpoch.assign(regions.size(), 0u);
+        m_regionMatch.assign(regions.size(), 0u);
+    }
+    VU1CompiledFn fn = nullptr;
+    for (const uint32_t i : index.byPair[pair])
+    {
+        if (m_regionEpoch[i] != m_residentEpoch)
+        {
+            const VU1CompiledRegion &r = regions[i];
+            m_regionMatch[i] = vu1RegionHash(vuCode + r.addr, r.size) == r.hash ? 1u : 0u;
+            m_regionEpoch[i] = m_residentEpoch;
+        }
+        if (m_regionMatch[i])
+            fn = regions[i].fn;
+    }
+    m_residentFn[pair] = fn;
+    m_residentEpochOf[pair] = m_residentEpoch;
 }
 
 namespace s3perf

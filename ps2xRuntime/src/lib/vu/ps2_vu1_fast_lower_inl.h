@@ -85,7 +85,7 @@ VU1_FORCEINLINE void VU1Fast::execLowerInl(uint32_t instr, uint8_t *vuData, uint
         uint8_t dest = (instr >> 21) & 0xF;
         int16_t imm = IMM11(instr);
         uint32_t addr = ((uint32_t)(int32_t)(m_state.vi[is] + imm)) * 16u;
-        addr &= (dataSize - 1);
+        addr &= (dataSize - 1) & ~15u; // addr is a multiple of 16, so this is the same mask; with a constant size the bounds check folds away
         if (addr + 16 <= dataSize)
         {
             float tmp[4];
@@ -101,7 +101,7 @@ VU1_FORCEINLINE void VU1Fast::execLowerInl(uint32_t instr, uint8_t *vuData, uint
         uint8_t dest = (instr >> 21) & 0xF;
         int16_t imm = IMM11(instr);
         uint32_t addr = ((uint32_t)(int32_t)(m_state.vi[it] + imm)) * 16u;
-        addr &= (dataSize - 1);
+        addr &= (dataSize - 1) & ~15u; // addr is a multiple of 16, so this is the same mask; with a constant size the bounds check folds away
         if (addr + 16 <= dataSize)
         {
             uint32_t words[4]{};
@@ -117,7 +117,7 @@ VU1_FORCEINLINE void VU1Fast::execLowerInl(uint32_t instr, uint8_t *vuData, uint
         uint8_t dest = (instr >> 21) & 0xF;
         int16_t imm = IMM11(instr);
         uint32_t addr = ((uint32_t)(int32_t)(m_state.vi[is] + imm)) * 16u;
-        addr &= (dataSize - 1);
+        addr &= (dataSize - 1) & ~15u; // addr is a multiple of 16, so this is the same mask; with a constant size the bounds check folds away
         if (addr + 16 <= dataSize)
         {
             int comp = 0;
@@ -143,7 +143,7 @@ VU1_FORCEINLINE void VU1Fast::execLowerInl(uint32_t instr, uint8_t *vuData, uint
         uint8_t dest = (instr >> 21) & 0xF;
         int16_t imm = IMM11(instr);
         uint32_t addr = ((uint32_t)(int32_t)(m_state.vi[is] + imm)) * 16u;
-        addr &= (dataSize - 1);
+        addr &= (dataSize - 1) & ~15u; // addr is a multiple of 16, so this is the same mask; with a constant size the bounds check folds away
         if (addr + 16 <= dataSize)
         {
             const uint32_t val = static_cast<uint32_t>(static_cast<uint16_t>(m_state.vi[it] & 0xFFFF));
@@ -450,7 +450,7 @@ VU1_FORCEINLINE void VU1Fast::execLowerInl(uint32_t instr, uint8_t *vuData, uint
             case 0x34: // LQI (Load Quadword, post-increment)
             {
                 uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viS]) * 16u;
-                addr &= (dataSize - 1);
+                addr &= (dataSize - 1) & ~15u; // addr is a multiple of 16, so this is the same mask; with a constant size the bounds check folds away
                 if (addr + 16 <= dataSize)
                 {
                     float tmp[4];
@@ -464,7 +464,7 @@ VU1_FORCEINLINE void VU1Fast::execLowerInl(uint32_t instr, uint8_t *vuData, uint
             case 0x35: // SQI (Store Quadword, post-increment)
             {
                 uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viT]) * 16u;
-                addr &= (dataSize - 1);
+                addr &= (dataSize - 1) & ~15u; // addr is a multiple of 16, so this is the same mask; with a constant size the bounds check folds away
                 if (addr + 16 <= dataSize)
                 {
                     uint32_t words[4]{};
@@ -480,7 +480,7 @@ VU1_FORCEINLINE void VU1Fast::execLowerInl(uint32_t instr, uint8_t *vuData, uint
                 if (viS != 0)
                     m_state.vi[viS] = (int16_t)(m_state.vi[viS] - 1);
                 uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viS]) * 16u;
-                addr &= (dataSize - 1);
+                addr &= (dataSize - 1) & ~15u; // addr is a multiple of 16, so this is the same mask; with a constant size the bounds check folds away
                 if (addr + 16 <= dataSize)
                 {
                     float tmp[4];
@@ -494,7 +494,7 @@ VU1_FORCEINLINE void VU1Fast::execLowerInl(uint32_t instr, uint8_t *vuData, uint
                 if (viT != 0)
                     m_state.vi[viT] = (int16_t)(m_state.vi[viT] - 1);
                 uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viT]) * 16u;
-                addr &= (dataSize - 1);
+                addr &= (dataSize - 1) & ~15u; // addr is a multiple of 16, so this is the same mask; with a constant size the bounds check folds away
                 if (addr + 16 <= dataSize)
                 {
                     uint32_t words[4]{};
@@ -585,7 +585,7 @@ VU1_FORCEINLINE void VU1Fast::execLowerInl(uint32_t instr, uint8_t *vuData, uint
             case 0x3E: // ILWR - integer load word from address in VI[is]
             {
                 uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viS]) * 16u;
-                addr &= (dataSize - 1);
+                addr &= (dataSize - 1) & ~15u; // addr is a multiple of 16, so this is the same mask; with a constant size the bounds check folds away
                 if (addr + 16 <= dataSize)
                 {
                     int comp = 0;
@@ -607,7 +607,7 @@ VU1_FORCEINLINE void VU1Fast::execLowerInl(uint32_t instr, uint8_t *vuData, uint
             case 0x3F: // ISWR - integer store word to address in VI[is]
             {
                 uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viS]) * 16u;
-                addr &= (dataSize - 1);
+                addr &= (dataSize - 1) & ~15u; // addr is a multiple of 16, so this is the same mask; with a constant size the bounds check folds away
                 if (addr + 16 <= dataSize)
                 {
                     const uint32_t val =

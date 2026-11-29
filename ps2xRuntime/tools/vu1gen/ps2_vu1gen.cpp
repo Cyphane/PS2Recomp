@@ -355,6 +355,7 @@ static std::vector<bool> deadMacProgram(VU1Fast &dec, const Program &p, const st
     return dead;
 }
 
+static bool g_inlineStalls = true; // s3recomp: exact pairs take VF/VI stalls inline (see emitPair)
 static bool g_programWritesZeroRegs = true; // s3recomp: per program, set before its blocks are emitted
 
 static void emitPair(std::string &o, VU1Fast &dec, const Program &p, uint32_t A, BlockTiming &timing, int pairIndex, bool macDead)
@@ -392,7 +393,15 @@ static void emitPair(std::string &o, VU1Fast &dec, const Program &p, uint32_t A,
         ready += " for (const auto &e : v.m_efu) if (e.valid) r = std::max(r, e.readyCycle);";
     if (d.lowerUsage.pipeline == VU1Fast::PipelineXgkick)
         ready += " if (v.m_xgkick.active) r = std::max(r, v.m_cycle + 1u);";
-    if (!ready.empty())
+    // s3recomp: a stall only on VF/VI results (cycles that advanceTo does not change) is taken right
+    // here, as stallPair would take it (its decode and generic readiness scan were most of the cost
+    // of exact blocks that stall); stalls on Q, P or PATH1 still go through stallPair.
+    const bool regOnlyStall = !(d.lowerUsage.pipeline == VU1Fast::PipelineFdiv || d.lowerUsage.waitQ ||
+                                d.lowerUsage.pipeline == VU1Fast::PipelineEfu || d.lowerUsage.waitP ||
+                                d.lowerUsage.pipeline == VU1Fast::PipelineXgkick);
+    if (!ready.empty() && regOnlyStall && g_inlineStalls)
+        emit(o, "    { uint64_t r = v.m_cycle;%s if (r > v.m_cycle) { if (r >= budgetEnd) { v.advanceTo(budgetEnd); return kGenBudget; } v.advanceTo(r); } }\n", ready.c_str());
+    else if (!ready.empty())
         emit(o, "    { uint64_t r = v.m_cycle;%s if (r > v.m_cycle && !v.stallPair(0x%Xu, budgetEnd)) return kGenBudget; }\n", ready.c_str(), A);
     const uint8_t writtenVi = d.viWriteMask ? static_cast<uint8_t>(__builtin_ctz(d.viWriteMask)) : 0u;
     if (writtenVi && d.lowerUsage.delaysNextBranchRead)
@@ -848,6 +857,17 @@ static bool emitLeanBlock(std::string &o, VU1Fast &dec, const Program &p, uint32
     }
     if (anySegment)
         cond += " && v.m_eagerStatus";
+    // s3recomp: a block with no turbo segment and no XGKICK may also run lean while PATH1 is still
+    // transferring an earlier XGKICK: its plain pairs then advance PATH1 each cycle as the exact path
+    // does (control pairs already do, in pairEnd; static stalls in advanceTo), so stores and PATH1
+    // reads interleave exactly as there. Only an XGKICK's issue (which waits for PATH1) needs the
+    // exact path, and a turbo segment, which moves the cycle in one step.
+    bool xgkickTolerant = !anySegment;
+    for (uint32_t k = 0; k < n && xgkickTolerant; ++k)
+        if (d[k].lowerUsage.pipeline == VU1Fast::PipelineXgkick)
+            xgkickTolerant = false;
+    const char *xgkickGuard = xgkickTolerant ? "" : " || v.m_xgkick.active";
+    const char *xgkickCond = xgkickTolerant ? "" : " && !v.m_xgkick.active";
     // s3recomp: a stall of the block's first pair (on results of earlier code) is taken here, as
     // stallPair would take it, and the block then runs from that cycle. Later pairs' conditions are
     // still checked after it.
@@ -862,10 +882,10 @@ static bool emitLeanBlock(std::string &o, VU1Fast &dec, const Program &p, uint32
     if (!first.empty())
     {
         emit(o, "  { uint64_t r = v.m_cycle;%s\n", first.c_str());
-        emit(o, "    if (r > v.m_cycle) { if (r + %du > budgetEnd || v.m_stopRequested || v.m_xgkick.active) return %s(v, budgetEnd); v.advanceTo(r); } }\n", total, exactName.c_str());
+        emit(o, "    if (r > v.m_cycle) { if (r + %du > budgetEnd || v.m_stopRequested%s) return %s(v, budgetEnd); v.advanceTo(r); } }\n", total, xgkickGuard, exactName.c_str());
     }
     emit(o, "  const uint64_t b = v.m_cycle;\n");
-    emit(o, "  if (!(b + %du <= budgetEnd && !v.m_stopRequested && !v.m_xgkick.active%s))\n    return %s(v, budgetEnd);\n", total, cond.c_str(), exactName.c_str());
+    emit(o, "  if (!(b + %du <= budgetEnd && !v.m_stopRequested%s%s))\n    return %s(v, budgetEnd);\n", total, xgkickCond, cond.c_str(), exactName.c_str());
     emit(o, "  v.commitIfDue();\n");
     // last writer of each (reg, lane) / vi in the block: its readiness is stored for later blocks
     std::vector<std::vector<std::pair<int, int>>> storeVf(n);
@@ -925,7 +945,11 @@ static bool emitLeanBlock(std::string &o, VU1Fast &dec, const Program &p, uint32
         prevRecorded = records;
         if (!ctrl && !prevCtrl)
         {
-            emit(o, g_programWritesZeroRegs ? "    v.resetZeroRegs();\n    ++v.m_cycle;\n    v.commitIfDue();\n  }\n" : "    ++v.m_cycle;\n    v.commitIfDue();\n  }\n");
+            if (xgkickTolerant)
+                emit(o, g_programWritesZeroRegs ? "    v.resetZeroRegs();\n    ++v.m_cycle;\n    v.commitIfDue();\n    if (v.m_xgkick.active) v.progressXgkick();\n  }\n"
+                                                : "    ++v.m_cycle;\n    v.commitIfDue();\n    if (v.m_xgkick.active) v.progressXgkick();\n  }\n");
+            else
+                emit(o, g_programWritesZeroRegs ? "    v.resetZeroRegs();\n    ++v.m_cycle;\n    v.commitIfDue();\n  }\n" : "    ++v.m_cycle;\n    v.commitIfDue();\n  }\n");
             lastPlain = true;
         }
         else
@@ -995,6 +1019,8 @@ int main(int argc, char **argv)
             g_leanBlocks = false;
         else if (arg == "--no-turbo")
             g_turbo = false;
+        else if (arg == "--no-inline-stalls")
+            g_inlineStalls = false;
         else if (arg == "--tag" && a + 1 < argc)
             tag = argv[++a];
         else

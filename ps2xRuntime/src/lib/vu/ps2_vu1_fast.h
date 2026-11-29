@@ -7,6 +7,7 @@
 #include "runtime/ps2_vu1.h"
 
 #include <array>
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 
@@ -522,13 +523,24 @@ public: // generated VU1 code accesses the core directly
     void applyFmacDestInl(uint32_t upper, float *dst, float *result, uint8_t dest);
     bool fmacExactInl(uint32_t upper, uint32_t component, double &result) const;
     bool fmacSimdInl(uint32_t instr); // four-lane fast path (ps2_vu1_fast_upper_inl.h)
+    bool fmacSimdCold(uint32_t instr); // s3recomp: its out-of-line retry for generated code
     template <bool Daz>
     bool fmacSimdInlT(uint32_t instr);
     bool miscSimdInl(uint32_t instr); // four-lane MAX/MINI/ITOF/FTOI/ABS/CLIP
     void queueFsset(uint16_t immediate);
     void queueClip(uint32_t clip);
     void queueFcset(uint32_t clip);
-    void queueQ(float value, uint32_t latency, uint32_t statusDi);
+    // s3recomp: inline (generated code issues DIV/SQRT/RSQRT in its hot loops)
+    VU1_HOT_INLINE void queueQ(float value, uint32_t latency, uint32_t statusDi)
+    {
+        uint32_t ignoredFlags = 0u;
+        value = normalizeResult(value, ignoredFlags);
+        m_fdiv.valid = true;
+        m_fdiv.readyCycle = m_cycle + latency;
+        m_nextCommit = m_nextCommit < m_fdiv.readyCycle ? m_nextCommit : m_fdiv.readyCycle;
+        m_fdiv.value = value;
+        m_fdiv.statusDi = statusDi & 0x30u;
+    }
     void queueP(float value, uint32_t latency);
     // The interpreter commits a store at the next cycle boundary, before PATH1 reads VU memory for
     // that boundary and before any later instruction can load it, so writing now is equivalent.
@@ -559,6 +571,7 @@ public: // generated VU1 code accesses the core directly
     void advanceTo(uint64_t targetCycle);
     void flushPipelines();
     void progressXgkick();
+    void progressXgkickCycles(uint64_t cycles);
     void finishXgkick();
     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;
     void markPairWrites(const DecodedInstructionPair &decoded);
@@ -581,7 +594,29 @@ public: // generated VU1 code accesses the core directly
         __builtin_memcpy(&value, &bits, 4);
         return value;
     }
-    float normalizeResult(float value, uint32_t &laneFlags) const;
+    VU1_HOT_INLINE float normalizeResult(float value, uint32_t &laneFlags) const
+    {
+        uint32_t bits = 0;
+        __builtin_memcpy(&bits, &value, sizeof(bits));
+        const uint32_t sign = bits & 0x80000000u;
+        const uint32_t magnitude = bits & 0x7FFFFFFFu;
+        const uint32_t exponent = (bits >> 23) & 0xFFu;
+        laneFlags = sign != 0u ? 0x2u : 0u;
+        if (magnitude == 0u)
+            laneFlags |= 0x1u;
+        else if (exponent == 0u)
+        {
+            laneFlags |= 0x5u;
+            bits = sign;
+        }
+        else if (exponent == 0xFFu)
+        {
+            laneFlags |= 0x8u;
+            bits = sign | 0x7F7FFFFFu;
+        }
+        __builtin_memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
     uint32_t microAddressMask() const { return m_unit == Unit::VU1 ? 0x3FFFu : 0x0FFFu; }
     VU1_HOT_INLINE int32_t readBranchVi(uint8_t reg) const
     {
@@ -594,5 +629,18 @@ public: // generated VU1 code accesses the core directly
     void recordViWriteForBranch(uint8_t reg, int32_t oldValue);
     void reportReservedInstruction(bool upper, uint32_t instruction);
     float broadcast(const float *vf, uint8_t bc) { return normalizeOperand(vf[bc & 3u]); }
+
+    // s3recomp: lazy decode cache and resident-program table. A new code generation (any VU1
+    // microcode upload) used to decode all 2048 pairs and hash every compiled program at once; now
+    // a pair is decoded, and the programs covering a pc are hashed, the first time they are needed
+    // in that generation (epoch stamps). Kept at the end of the class so generated code's member
+    // offsets do not move.
+    uint32_t m_decodedEpoch = 1u;
+    std::array<uint32_t, kMaxDecodedPairs> m_decodedEpochOf{};
+    uint32_t m_residentEpoch = 1u;
+    std::array<uint32_t, 2048> m_residentEpochOf{};
+    std::vector<uint32_t> m_regionEpoch;  // per compiled region: epoch its hash was last checked in
+    std::vector<uint8_t> m_regionMatch;   // and whether it matched
+    void resolveResident(const uint8_t *vuCode, uint32_t codeSize, uint32_t pair);
 };
 

@@ -561,6 +561,167 @@ VU1_FORCEINLINE bool VU1Fast::fmacSimdInlT(uint32_t instr)
     return true;
 }
 
+// s3recomp: the out-of-line retry of fmacSimdInlT<true> for generated code, before the exact scalar
+// code: the same computation as the turbo segments' cold path (vu1TurboFmacT<..., true>), which the
+// VU1 benchmark checks bit for bit: operands normalized (an infinity or NaN acts as a signed FLT_MAX,
+// as normalizeOperand makes it), and a multiply-add whose rounded product cancelled acc to zero
+// judged exactly (vu1inl::cancelledSumFlags). Whatever that cannot judge still takes the scalar code.
+// Control pairs whose FMAC cancels to zero every time (a cross product's equal terms) took the
+// scalar code on every run.
+inline VU1_NOINLINE bool VU1Fast::fmacSimdCold(uint32_t instr)
+{
+    const bool special = (instr & 0x3Cu) == 0x3Cu;
+    const uint32_t code = special ? ((instr & 0x3u) | ((instr >> 4) & 0x7Cu)) : (instr & 0x3Fu);
+    enum Kind { kAdd, kSub, kMul, kMadd, kMsub, kNone };
+    enum Src { kBc, kQ, kI, kVt, kOp };
+    Kind kind = kNone;
+    Src src = kVt;
+    if (code <= 0x03u) { kind = kAdd; src = kBc; }
+    else if (code <= 0x07u) { kind = kSub; src = kBc; }
+    else if (code <= 0x0Bu) { kind = kMadd; src = kBc; }
+    else if (code <= 0x0Fu) { kind = kMsub; src = kBc; }
+    else if (code >= 0x18u && code <= 0x1Bu) { kind = kMul; src = kBc; }
+    else switch (code)
+    {
+    case 0x1Cu: kind = kMul; src = kQ; break;
+    case 0x1Eu: kind = kMul; src = kI; break;
+    case 0x20u: kind = kAdd; src = kQ; break;
+    case 0x21u: kind = kMadd; src = kQ; break;
+    case 0x22u: kind = kAdd; src = kI; break;
+    case 0x23u: kind = kMadd; src = kI; break;
+    case 0x24u: kind = kSub; src = kQ; break;
+    case 0x25u: kind = kMsub; src = kQ; break;
+    case 0x26u: kind = kSub; src = kI; break;
+    case 0x27u: kind = kMsub; src = kI; break;
+    case 0x28u: kind = kAdd; src = kVt; break;
+    case 0x29u: kind = kMadd; src = kVt; break;
+    case 0x2Au: kind = kMul; src = kVt; break;
+    case 0x2Cu: kind = kSub; src = kVt; break;
+    case 0x2Du: kind = kMsub; src = kVt; break;
+    case 0x2Eu: kind = special ? kMul : kMsub; src = kOp; break;
+    default: break;
+    }
+    if (kind == kNone)
+        return false;
+    if (src == kOp && (DEST(instr) & 1u) != 0u)
+        return false;
+
+    const uint32_t dest = DEST(instr);
+    const uint32_t moveMask = vu1inl::kRev4[dest];
+    auto loadOperand = [](const float *p) -> __m128 {
+        return _mm_castsi128_ps(vu1inl::normalize4(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p))));
+    };
+    __m128 vs = loadOperand(m_state.vf[FS(instr)]);
+    __m128 right;
+    if (src == kOp)
+    {
+        right = loadOperand(m_state.vf[FT(instr)]);
+        vs = _mm_shuffle_ps(vs, vs, _MM_SHUFFLE(3, 0, 2, 1));
+        right = _mm_shuffle_ps(right, right, _MM_SHUFFLE(3, 1, 0, 2));
+    }
+    else if (src == kQ)
+        right = _mm_set1_ps(normalizeOperand(m_state.q));
+    else if (src == kI)
+        right = _mm_set1_ps(normalizeOperand(m_state.i));
+    else
+    {
+        right = loadOperand(m_state.vf[FT(instr)]);
+        if (src == kBc)
+        {
+            switch (instr & 3u)
+            {
+            case 0u: right = _mm_shuffle_ps(right, right, 0x00); break;
+            case 1u: right = _mm_shuffle_ps(right, right, 0x55); break;
+            case 2u: right = _mm_shuffle_ps(right, right, 0xAA); break;
+            default: right = _mm_shuffle_ps(right, right, 0xFF); break;
+            }
+        }
+    }
+
+    __m128 result;
+    __m128i unusual;
+    __m128 zeroLanes;
+    __m128 signSrc;
+    uint32_t extraSticky = 0u;
+    if (kind == kAdd || kind == kSub)
+    {
+        result = kind == kAdd ? _mm_add_ps(vs, right) : _mm_sub_ps(vs, right);
+        const __m128i rb = _mm_castps_si128(result);
+        const __m128 cancels = kind == kAdd ? _mm_cmpeq_ps(vs, _mm_xor_ps(right, _mm_set1_ps(-0.0f))) : _mm_cmpeq_ps(vs, right);
+        const __m128i zero = _mm_and_si128(_mm_cmpeq_epi32(_mm_and_si128(rb, _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128()),
+                                           _mm_castps_si128(cancels));
+        unusual = _mm_andnot_si128(zero, vu1inl::unusual4fast(rb));
+        zeroLanes = _mm_castsi128_ps(zero);
+        signSrc = result;
+    }
+    else
+    {
+        const __m128 product = _mm_mul_ps(vs, right);
+        const __m128 productZero = _mm_or_ps(_mm_cmpeq_ps(vs, _mm_setzero_ps()), _mm_cmpeq_ps(right, _mm_setzero_ps()));
+        const __m128i productUnusual = _mm_andnot_si128(_mm_castps_si128(productZero), vu1inl::unusual4fast(_mm_castps_si128(product)));
+        if (kind == kMul)
+        {
+            result = product;
+            unusual = productUnusual;
+            zeroLanes = productZero;
+            signSrc = result;
+        }
+        else
+        {
+            const __m128 acc = loadOperand(m_state.acc);
+            result = kind == kMadd ? _mm_add_ps(acc, product) : _mm_sub_ps(acc, product);
+            const __m128 resultZero = _mm_and_ps(productZero, _mm_cmpeq_ps(acc, _mm_setzero_ps()));
+            unusual = _mm_or_si128(_mm_andnot_si128(_mm_castps_si128(resultZero), vu1inl::unusual4fast(_mm_castps_si128(result))), productUnusual);
+            zeroLanes = resultZero;
+            signSrc = result;
+            const __m128i cancel = _mm_andnot_si128(
+                _mm_or_si128(_mm_castps_si128(resultZero), productUnusual),
+                _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(result), _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128()));
+            const uint32_t cancelBits = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(cancel))) & moveMask;
+            uint32_t cz = 0u, cs = 0u;
+            if (cancelBits != 0u &&
+                (kind == kMadd ? vu1inl::cancelledSumFlags<true>(acc, vs, right, cancelBits, cz, cs)
+                               : vu1inl::cancelledSumFlags<false>(acc, vs, right, cancelBits, cz, cs)))
+            {
+                unusual = _mm_andnot_si128(cancel, unusual);
+                zeroLanes = _mm_or_ps(zeroLanes, vu1inl::bitsToMask(cz));
+                signSrc = _mm_or_ps(_mm_andnot_ps(vu1inl::bitsToMask(cancelBits), result), vu1inl::bitsToMask(cs));
+            }
+            const uint32_t productZeros = static_cast<uint32_t>(_mm_movemask_ps(productZero)) & moveMask;
+            extraSticky = ((static_cast<uint32_t>(_mm_movemask_ps(product)) & moveMask) ? 0x2u : 0u) | (productZeros ? 0x1u : 0u);
+        }
+    }
+    if (static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(unusual))) & moveMask)
+        return false;
+
+    m_currentUpperInstruction = instr;
+    if (dest == 0u)
+        return true;
+    const uint32_t zeros = static_cast<uint32_t>(_mm_movemask_ps(zeroLanes)) & moveMask;
+    const uint32_t signs = static_cast<uint32_t>(_mm_movemask_ps(signSrc)) & moveMask;
+    float *dst = special ? m_state.acc : m_state.vf[FD(instr)];
+    const __m128i laneMask = _mm_set_epi32((dest & 1u) ? -1 : 0, (dest & 2u) ? -1 : 0, (dest & 4u) ? -1 : 0, (dest & 8u) ? -1 : 0);
+    const __m128 old = _mm_loadu_ps(dst);
+    _mm_storeu_ps(dst, _mm_blendv_ps(old, result, _mm_castsi128_ps(laneMask)));
+
+    const uint32_t mac = static_cast<uint32_t>(vu1inl::kRev4[zeros]) | (static_cast<uint32_t>(vu1inl::kRev4[signs]) << 4);
+    const uint32_t status = (zeros ? 0x1u : 0u) | (signs ? 0x2u : 0u);
+    if (flagsAtIssue(mac, status, extraSticky))
+        return true;
+    FlagPipelineEntry *entry = pushFlagEntry();
+    if (!entry)
+    {
+        reportReservedInstruction(true, 0xFFFFFFFFu);
+        return true;
+    }
+    entry->mac = mac;
+    entry->status = status;
+    entry->extraSticky = extraSticky;
+    entry->writesMac = true;
+    entry->writesStatus = true;
+    return true;
+}
+
 // s3recomp: four-lane versions of the common upper instructions that set no MAC/status flags (MAX,
 // MINI, ITOF, FTOI, ABS) and of CLIP, with the same results as the scalar code.
 VU1_FORCEINLINE bool VU1Fast::miscSimdInl(uint32_t instr)
@@ -659,6 +820,10 @@ VU1_FORCEINLINE bool VU1Fast::miscSimdInl(uint32_t)
 {
     return false;
 }
+inline bool VU1Fast::fmacSimdCold(uint32_t)
+{
+    return false;
+}
 #endif
 
 // Generated programs inline only the four-lane FMAC fast path; everything else (other upper
@@ -680,6 +845,8 @@ VU1_FORCEINLINE void VU1Fast::execUpperInl(uint32_t instr)
 VU1_FORCEINLINE void VU1Fast::execUpperInlDaz(uint32_t instr)
 {
     if (fmacSimdInlT<true>(instr) || miscSimdInl(instr))
+        return;
+    if (fmacSimdCold(instr))
         return;
     // The exact path (unusual results and operands) runs without denormals-are-zero, as everywhere else.
     const unsigned int csr = _mm_getcsr();
