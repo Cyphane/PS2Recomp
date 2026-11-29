@@ -800,7 +800,7 @@ namespace ps2_stubs
         mem.processPendingTransfers();
 
         ps2TraceGuestRangeWrite(rdram, dstAddr, totalImageBytes, "sceGsExecStoreImage", ctx);
-        s3gsq::drain(); // the download is produced by the GS thread
+        s3gfx::externalSyncPoint(); // the download is produced by the graphics worker and the GS thread
         const uint32_t got = runtime->gs().consumeLocalToHostBytes(dst, totalImageBytes);
         static const bool traceImages = std::getenv("PS2X_TRACE_GSIMAGE") != nullptr;
         if (traceImages || got != totalImageBytes)

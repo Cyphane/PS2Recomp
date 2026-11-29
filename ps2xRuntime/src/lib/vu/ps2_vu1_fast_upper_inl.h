@@ -348,6 +348,15 @@ namespace vu1inl
         return _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi32(e, _mm_setzero_si128()), _mm_cmpeq_epi32(e, expMask)),
                             _mm_cmpeq_epi32(mag, _mm_set1_epi32(0x7F7FFFFF)));
     }
+    // The same lanes as unusual4 in four operations: the magnitude minus the smallest normal is,
+    // as an unsigned number, at least FLT_MAX minus it exactly for zero/denormal (it wraps),
+    // FLT_MAX and exponent 255.
+    VU1_FORCEINLINE __m128i unusual4fast(__m128i b)
+    {
+        const __m128i t = _mm_sub_epi32(_mm_and_si128(b, _mm_set1_epi32(0x7FFFFFFF)), _mm_set1_epi32(0x00800000));
+        return _mm_cmpgt_epi32(_mm_xor_si128(t, _mm_set1_epi32(static_cast<int>(0x80000000u))),
+                               _mm_set1_epi32(static_cast<int>(0xFEFFFFFEu)));
+    }
     // VU lane masks are x=8 .. w=1; SSE movemask bits are x=1 .. w=8.
     constexpr uint8_t kRev4[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
     // SSE movemask bits -> four-lane all-ones masks.

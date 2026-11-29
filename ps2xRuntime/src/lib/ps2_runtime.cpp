@@ -473,7 +473,7 @@ namespace s3prof
 // alongside the game thread instead of inside it. Nothing the game waits on depends on that work:
 // DMA completion does not, and whatever does read GS results - privileged GS registers, CSR flags
 // (FINISH/SIGNAL), image downloads, the libgraph stubs, buffer flips - first waits for the queue to
-// empty (drain). PS2X_GS_THREAD=0 turns it off; it is also off with the experimental graphics worker.
+// empty (drain). PS2X_GS_THREAD=0 turns it off.
 namespace s3gsq
 {
     namespace
@@ -532,9 +532,11 @@ namespace s3gsq
         return on;
     }
 
+    // s3recomp: also on with the graphics worker, which then runs VIF1/VU1 and hands GIF packets on
+    // here, so the EE, VU1 and GS work in a pipeline (sync points wait for the worker, then drain).
     bool active()
     {
-        return enabledSetting() && !s3gfx::enabled();
+        return enabledSetting();
     }
 
     void setProcessor(std::function<void(const uint8_t *, uint32_t)> fn)

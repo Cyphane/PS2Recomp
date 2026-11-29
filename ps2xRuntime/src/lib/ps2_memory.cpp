@@ -1,3 +1,4 @@
+#include <map>
 #include "ipu/ps2_ipu.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
@@ -133,8 +134,8 @@ namespace s3gfx
         }();
         return on;
     }
-    // s3recomp: early completion (work in progress, off by default: PS2X_GFX_EARLY_DONE=1 with
-    // PS2X_GFX_THREAD=1 turns it on; it still breaks Shining Wind's tornado, which then draws black). A VIF1/GIF kick completes on the EE thread straight away - D_STAT, the DMAC handler cause,
+    // s3recomp: early completion (on with PS2X_GFX_THREAD=1; PS2X_GFX_EARLY_DONE=0 turns it off and
+    // brings back completion at the end of each job, under which the EE waits for every job). A VIF1/GIF kick completes on the EE thread straight away - D_STAT, the DMAC handler cause,
     // CHCR.STR and QWC - exactly as the synchronous path completes it, while the worker runs the
     // transfer behind. From the EE's side the kick then looks just like a synchronous one, and the EE
     // waits for the worker only where it could see the worker's results: VIF/GIF registers, VU1
@@ -145,7 +146,7 @@ namespace s3gfx
     {
         static const bool on = [] {
             const char *v = std::getenv("PS2X_GFX_EARLY_DONE");
-            return v && v[0] == '1';
+            return !(v && v[0] == '0');
         }();
         return on && enabled();
     }
@@ -378,11 +379,11 @@ namespace s3gfx
     std::atomic<uint64_t> gsRegWaits[0x110]{}; // by (offset >> 4), for the log
     static inline void gsRegSync(uint32_t address)
     {
-        s3gsq::drain(); // privileged GS registers: queued packets come first
         const uint64_t before = syncs.load(std::memory_order_relaxed);
-        sync(3);
+        sync(3); // the worker may still be handing packets to the GS thread
         if (syncs.load(std::memory_order_relaxed) != before)
             gsRegWaits[((address - PS2_GS_PRIV_REG_BASE) >> 4) % 0x110u].fetch_add(1, std::memory_order_relaxed);
+        s3gsq::drain(); // privileged GS registers: queued packets come first
     }
     static inline int ioReason(uint32_t a)
     {
@@ -2503,8 +2504,14 @@ void PS2Memory::processPendingTransfers()
     }
 }
 
+namespace s3iotrace { bool on(); extern std::mutex mu; extern std::map<uint32_t, uint32_t> causes; }
 void PS2Memory::queueCompletedDmacCause(uint32_t cause)
 {
+    if (s3iotrace::on())
+    {
+        std::lock_guard<std::mutex> lock(s3iotrace::mu);
+        ++s3iotrace::causes[cause];
+    }
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     m_completedDmacCauses.push_back(cause);
 }
@@ -2876,8 +2883,51 @@ int PS2Memory::pollDmaRegisters()
     return 0;
 }
 
+// s3recomp debug: PS2X_IOTRACE=1 prints, every second, which registers the EE read and the
+// values it saw, and which DMAC/INTC causes were queued.
+namespace s3iotrace
+{
+    bool on()
+    {
+        static const bool v = std::getenv("PS2X_IOTRACE") != nullptr;
+        return v;
+    }
+    std::mutex mu;
+    std::map<uint32_t, std::map<uint32_t, uint32_t>> reads;
+    std::map<uint32_t, uint32_t> causes;
+    uint64_t lastNs = 0;
+    void maybeDump()
+    {
+        const uint64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (now - lastNs < 1000000000ull)
+            return;
+        lastNs = now;
+        std::fprintf(stderr, "[iotrace] ---\n");
+        for (const auto &[a, vals] : reads)
+        {
+            uint64_t total = 0;
+            for (const auto &[v, n] : vals)
+                total += n;
+            std::fprintf(stderr, "[iotrace] read %08x x%llu:", a, (unsigned long long)total);
+            int k = 0;
+            for (const auto &[v, n] : vals)
+            {
+                if (k++ >= 6) { std::fprintf(stderr, " ..(%zu values)", vals.size()); break; }
+                std::fprintf(stderr, " %08x(%u)", v, n);
+            }
+            std::fprintf(stderr, "\n");
+        }
+        for (const auto &[c, n] : causes)
+            std::fprintf(stderr, "[iotrace] cause %08x x%u\n", c, n);
+        reads.clear();
+        causes.clear();
+    }
+}
+
 uint32_t PS2Memory::readIORegister(uint32_t address)
 {
+    auto impl = [&]() -> uint32_t
+    {
     // DMA status/control and VIF1/GIF channel registers: apply whatever the worker has finished and
     // read on, as on hardware (a polling loop simply waits for the transfer). VIF/GIF registers,
     // which the worker changes as it goes, wait for it. Reads during sceDmaSend only fetch the
@@ -2994,6 +3044,15 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
     }
 
     return 0;
+    };
+    const uint32_t value = impl();
+    if (s3iotrace::on())
+    {
+        std::lock_guard<std::mutex> lock(s3iotrace::mu);
+        ++s3iotrace::reads[address][value];
+        s3iotrace::maybeDump();
+    }
+    return value;
 }
 
 void PS2Memory::registerCodeRegion(uint32_t start, uint32_t end)

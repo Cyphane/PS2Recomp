@@ -1,3 +1,4 @@
+#include <map>
 #include <xmmintrin.h>
 #include <vector>
 #include <chrono>
@@ -1848,6 +1849,35 @@ namespace s3perf
     extern thread_local bool inVu1;
 }
 
+namespace s3vu1miss
+{
+    struct Entry { uint64_t cycles = 0; uint64_t pairs = 0; uint32_t lo = 0xFFFFFFFFu, hi = 0; };
+    static std::map<uint32_t, Entry> g_byPage; // by 0x100-byte page of the PC
+    static uint64_t g_lastNs = 0;
+    void note(uint32_t pc, uint64_t cycles, const uint8_t *code, uint32_t codeSize, bool noRegions)
+    {
+        Entry &e = g_byPage[pc & ~0xFFu];
+        e.cycles += cycles;
+        ++e.pairs;
+        e.lo = std::min(e.lo, pc);
+        e.hi = std::max(e.hi, pc);
+        const uint64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (now - g_lastNs < 2000000000ull)
+            return;
+        g_lastNs = now;
+        std::fprintf(stderr, "[vu1-miss] interpreted VU1 code in the last 2 s (by 256-byte page)%s:\n", noRegions ? " (no native programs loaded)" : "");
+        for (const auto &[page, en] : g_byPage)
+        {
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t k = page; k < page + 0x100u && k < codeSize; ++k)
+                h = (h ^ code[k]) * 1099511628211ull;
+            std::fprintf(stderr, "[vu1-miss]   page %04x pcs %04x-%04x pairs=%llu cycles=%llu code-hash=%016llx\n", page, en.lo, en.hi,
+                         (unsigned long long)en.pairs, (unsigned long long)en.cycles, (unsigned long long)h);
+        }
+        g_byPage.clear();
+    }
+}
+
 void VU1Fast::run(uint8_t *vuCode, uint32_t codeSize,
                          uint8_t *vuData, uint32_t dataSize,
                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
@@ -1914,7 +1944,14 @@ void VU1Fast::run(uint8_t *vuCode, uint32_t codeSize,
             }
         }
         forceGeneric = false;
+        // s3recomp: PS2X_VU1_MISSES=1 reports VU1 code that runs in the core instead of as a native
+        // program (by the MSCAL/MSCNT start address), every 2 seconds: cycles and the code's hash.
+        static const bool s3missLog = std::getenv("PS2X_VU1_MISSES") != nullptr;
+        const uint64_t s3missBefore = m_cycle;
+        const uint32_t s3missPc = m_state.pc;
         const int r = stepPair(vuCode, codeSize, vuData, dataSize, gs, memory, budgetEnd);
+        if (s3missLog)
+            s3vu1miss::note(s3missPc, m_cycle - s3missBefore, vuCode, codeSize, compiledRegions().empty());
         if (r == kGenEnded)
         {
             programEnded = true;

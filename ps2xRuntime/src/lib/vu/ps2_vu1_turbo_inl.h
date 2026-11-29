@@ -103,10 +103,22 @@ VU1_FORCEINLINE void vu1TurboFmac(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &ma
     vu1TurboFmacT<I, WantMac, WantCur, false>(v, st, mac, cur);
 }
 
+namespace vu1turbo
+{
+    struct ColdOut
+    {
+        Sticky st;
+        uint32_t mac, cur;
+    };
+}
+
+// Takes and returns the accumulators by value, so the hot code's copies never have their address
+// taken and stay in registers.
 template <uint32_t I, bool WantMac, bool WantCur>
-VU1_NOINLINE void vu1TurboFmacCold(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &mac, uint32_t &cur)
+VU1_NOINLINE vu1turbo::ColdOut vu1TurboFmacCold(VU1Fast &v, vu1turbo::Sticky st, uint32_t mac, uint32_t cur)
 {
     vu1TurboFmacT<I, WantMac, WantCur, true>(v, st, mac, cur);
+    return {st, mac, cur};
 }
 
 template <uint32_t I, bool WantMac, bool WantCur, bool Cold>
@@ -168,7 +180,7 @@ VU1_FORCEINLINE void vu1TurboFmacT(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &m
         const __m128 cancels = info.kind == kAdd ? _mm_cmpeq_ps(vs, _mm_xor_ps(right, _mm_set1_ps(-0.0f))) : _mm_cmpeq_ps(vs, right);
         const __m128i zero = _mm_and_si128(_mm_cmpeq_epi32(_mm_and_si128(rb, _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128()),
                                            _mm_castps_si128(cancels));
-        unusual = _mm_andnot_si128(zero, vu1inl::unusual4(rb));
+        unusual = _mm_andnot_si128(zero, vu1inl::unusual4fast(rb));
         zeroLanes = _mm_castsi128_ps(zero);
         signSrc = result;
     }
@@ -176,7 +188,7 @@ VU1_FORCEINLINE void vu1TurboFmacT(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &m
     {
         product = _mm_mul_ps(vs, right);
         productZero = _mm_or_ps(_mm_cmpeq_ps(vs, _mm_setzero_ps()), _mm_cmpeq_ps(right, _mm_setzero_ps()));
-        const __m128i productUnusual = _mm_andnot_si128(_mm_castps_si128(productZero), vu1inl::unusual4(_mm_castps_si128(product)));
+        const __m128i productUnusual = _mm_andnot_si128(_mm_castps_si128(productZero), vu1inl::unusual4fast(_mm_castps_si128(product)));
         if constexpr (info.kind == kMul)
         {
             result = product;
@@ -191,7 +203,7 @@ VU1_FORCEINLINE void vu1TurboFmacT(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &m
                 unusualOperands = _mm_or_si128(unusualOperands, nonFinite(acc));
             result = info.kind == kMadd ? _mm_add_ps(acc, product) : _mm_sub_ps(acc, product);
             const __m128 resultZero = _mm_and_ps(productZero, _mm_cmpeq_ps(acc, _mm_setzero_ps()));
-            unusual = _mm_or_si128(_mm_andnot_si128(_mm_castps_si128(resultZero), vu1inl::unusual4(_mm_castps_si128(result))), productUnusual);
+            unusual = _mm_or_si128(_mm_andnot_si128(_mm_castps_si128(resultZero), vu1inl::unusual4fast(_mm_castps_si128(result))), productUnusual);
             zeroLanes = resultZero;
             signSrc = result;
             if constexpr (Cold)
@@ -216,7 +228,10 @@ VU1_FORCEINLINE void vu1TurboFmacT(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &m
     {
         if constexpr (!Cold)
         {
-            vu1TurboFmacCold<I, WantMac, WantCur>(v, st, mac, cur);
+            const vu1turbo::ColdOut o = vu1TurboFmacCold<I, WantMac, WantCur>(v, st, mac, cur);
+            st = o.st;
+            mac = o.mac;
+            cur = o.cur;
             return;
         }
         v.turboUpperSlow(I);
