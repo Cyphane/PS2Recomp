@@ -6,6 +6,7 @@
 #include "ps2_vu1_fast.h"
 #include "ps2_vu1_detail.h"
 
+#include <immintrin.h>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -25,6 +26,40 @@
 
 namespace vu1inl
 {
+    // s3recomp: VF/ACC writes as typed float stores. An _mm_storeu_ps is a may-alias store, after
+    // which the compiler must assume any memory changed, so generated code reloaded the core's state
+    // pointer, its VU memory pointer and every VF register it had just computed after each FMAC.
+    // Float stores (lane by lane; the compiler merges them into one vector store) can only alias
+    // other floats, and register writes at constant offsets from the same base never alias each
+    // other, so those values stay in host registers. The copies are bit exact (no FP operation).
+    template <uint32_t Dest>
+    VU1_FORCEINLINE void st4(float *p, __m128 x)
+    {
+#if defined(__GNUC__) || defined(__clang__)
+        if constexpr ((Dest & 8u) != 0u) p[0] = x[0];
+        if constexpr ((Dest & 4u) != 0u) p[1] = x[1];
+        if constexpr ((Dest & 2u) != 0u) p[2] = x[2];
+        if constexpr ((Dest & 1u) != 0u) p[3] = x[3];
+#else
+        const __m128 lm = _mm_castsi128_ps(_mm_set_epi32((Dest & 1u) ? -1 : 0, (Dest & 2u) ? -1 : 0, (Dest & 4u) ? -1 : 0, (Dest & 8u) ? -1 : 0));
+        _mm_storeu_ps(p, _mm_blendv_ps(_mm_loadu_ps(p), x, lm));
+#endif
+    }
+    VU1_FORCEINLINE __m128 ld4(const float *p) { return _mm_loadu_ps(p); }
+    // The same with a destination mask that is a constant only after inlining.
+    VU1_FORCEINLINE void st4d(float *p, __m128 x, uint32_t dest)
+    {
+#if defined(__GNUC__) || defined(__clang__)
+        if (dest & 8u) p[0] = x[0];
+        if (dest & 4u) p[1] = x[1];
+        if (dest & 2u) p[2] = x[2];
+        if (dest & 1u) p[3] = x[3];
+#else
+        const __m128 lm = _mm_castsi128_ps(_mm_set_epi32((dest & 1u) ? -1 : 0, (dest & 2u) ? -1 : 0, (dest & 4u) ? -1 : 0, (dest & 8u) ? -1 : 0));
+        _mm_storeu_ps(p, _mm_blendv_ps(_mm_loadu_ps(p), x, lm));
+#endif
+    }
+
     inline int32_t vuFloatToInt(float value, float scale)
     {
         const double scaled = static_cast<double>(value) * static_cast<double>(scale);
@@ -616,9 +651,7 @@ VU1_FORCEINLINE bool VU1Fast::fmacSimdInlT(uint32_t instr)
         return true;
     const uint32_t signs = static_cast<uint32_t>(_mm_movemask_ps(result)) & moveMask;
     float *dst = special ? m_state.acc : m_state.vf[FD(instr)];
-    const __m128i laneMask = _mm_set_epi32((dest & 1u) ? -1 : 0, (dest & 2u) ? -1 : 0, (dest & 4u) ? -1 : 0, (dest & 8u) ? -1 : 0);
-    const __m128 old = _mm_loadu_ps(dst);
-    _mm_storeu_ps(dst, _mm_blendv_ps(old, result, _mm_castsi128_ps(laneMask)));
+    vu1inl::st4d(dst, result, dest);
 
     const uint32_t mac = static_cast<uint32_t>(vu1inl::kRev4[zeros]) | (static_cast<uint32_t>(vu1inl::kRev4[signs]) << 4);
     const uint32_t status = (zeros ? 0x1u : 0u) | (signs ? 0x2u : 0u);
@@ -805,9 +838,7 @@ inline VU1_NOINLINE bool VU1Fast::fmacSimdCold(uint32_t instr)
     const uint32_t zeros = static_cast<uint32_t>(_mm_movemask_ps(zeroLanes)) & moveMask;
     const uint32_t signs = static_cast<uint32_t>(_mm_movemask_ps(signSrc)) & moveMask;
     float *dst = special ? m_state.acc : m_state.vf[FD(instr)];
-    const __m128i laneMask = _mm_set_epi32((dest & 1u) ? -1 : 0, (dest & 2u) ? -1 : 0, (dest & 4u) ? -1 : 0, (dest & 8u) ? -1 : 0);
-    const __m128 old = _mm_loadu_ps(dst);
-    _mm_storeu_ps(dst, _mm_blendv_ps(old, result, _mm_castsi128_ps(laneMask)));
+    vu1inl::st4d(dst, result, dest);
 
     const uint32_t mac = static_cast<uint32_t>(vu1inl::kRev4[zeros]) | (static_cast<uint32_t>(vu1inl::kRev4[signs]) << 4) | extraMac;
     const uint32_t status = (zeros ? 0x1u : 0u) | (signs ? 0x2u : 0u) | extraStatus;
@@ -836,9 +867,8 @@ VU1_FORCEINLINE bool VU1Fast::miscSimdInl(uint32_t instr)
     const uint32_t dest = DEST(instr);
     const __m128i laneMask = _mm_set_epi32((dest & 1u) ? -1 : 0, (dest & 2u) ? -1 : 0, (dest & 4u) ? -1 : 0, (dest & 8u) ? -1 : 0);
     auto load = [](const float *p) { return _mm_loadu_si128(reinterpret_cast<const __m128i *>(p)); };
-    auto store = [&](float *dst, __m128 value) {
-        _mm_storeu_ps(dst, _mm_blendv_ps(_mm_loadu_ps(dst), value, _mm_castsi128_ps(laneMask)));
-    };
+    (void)laneMask;
+    auto store = [&](float *dst, __m128 value) { vu1inl::st4d(dst, value, dest); };
     if (!special)
     {
         const bool isMax = (code >= 0x10u && code <= 0x13u) || code == 0x1Du || code == 0x2Bu;

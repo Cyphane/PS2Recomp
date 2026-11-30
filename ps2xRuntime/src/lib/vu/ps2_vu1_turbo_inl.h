@@ -354,10 +354,7 @@ VU1_FORCEINLINE void vu1TurboFmacT(VU1Fast &v, StickyT &st, uint32_t &mac, uint3
     }
     float *dst = special ? s.acc : s.vf[fd];
     const __m128 lm = _mm_castsi128_ps(_mm_set_epi32((dest & 1u) ? -1 : 0, (dest & 2u) ? -1 : 0, (dest & 4u) ? -1 : 0, (dest & 8u) ? -1 : 0));
-    if constexpr (dest == 0xFu)
-        _mm_storeu_ps(dst, result);
-    else
-        _mm_storeu_ps(dst, _mm_blendv_ps(_mm_loadu_ps(dst), result, lm));
+    vu1inl::st4<dest>(dst, result); // typed float stores (see vu1inl::st4)
     if constexpr (Cold)
     {
         st.zero = _mm_or_ps(st.zero, _mm_and_ps(zeroLanes, lm));
@@ -392,6 +389,170 @@ VU1_FORCEINLINE void vu1TurboFmacT(VU1Fast &v, StickyT &st, uint32_t &mac, uint3
         if constexpr (WantCur)
             cur = (zeros ? 0x1u : 0u) | (signs ? 0x2u : 0u) | (Cold ? extraCur : 0u);
     }
+}
+
+// s3recomp: register-cached turbo code. The generator keeps the VF registers and ACC a turbo segment
+// uses in locals (host registers) and writes them back at the segment's end and before anything out of
+// line that reads them, so the per-FMAC loads and stores of the register file are gone. These helpers
+// take and return register values instead of going through v.m_state. The arithmetic and the flag
+// results are those of the inline version of vu1TurboFmacT; an unusual lane writes the operands back,
+// runs the same out-of-line code (vu1TurboFmacCold, which works on v.m_state) and takes its result.
+namespace vu1turbo
+{
+    template <uint32_t Dest>
+    VU1_FORCEINLINE __m128 blendDest(__m128 old, __m128 x)
+    {
+        if constexpr (Dest == 0xFu)
+            return x;
+        else
+            return _mm_blend_ps(old, x, ((Dest & 8u) ? 1 : 0) | ((Dest & 4u) ? 2 : 0) | ((Dest & 2u) ? 4 : 0) | ((Dest & 1u) ? 8 : 0));
+    }
+    // LQ/LQI/LQD: the quadword at addr (a multiple of 16 inside VU data memory), as applyDest copies it.
+    VU1_FORCEINLINE __m128 lqLoad(const uint8_t *data, uint32_t addr)
+    {
+        __m128 m;
+        std::memcpy(&m, data + addr, 16);
+        return m;
+    }
+    // SQ/SQI/SQD: the same store as execLowerInl (queueStore).
+    template <uint32_t Dest>
+    VU1_FORCEINLINE void sqStore(VU1Fast &v, uint32_t addr, __m128 x)
+    {
+        alignas(16) uint32_t words[4];
+        _mm_store_si128(reinterpret_cast<__m128i *>(words), _mm_castps_si128(x));
+        v.queueStore(addr, words, static_cast<uint8_t>(Dest));
+    }
+}
+
+template <uint32_t I, bool WantMac, bool WantCur>
+VU1_FORCEINLINE void vu1TurboFmacL(VU1Fast &v, vu1turbo::Sticky &st, uint32_t &mac, uint32_t &cur, __m128 &dst,
+                                   const __m128 vsIn, const __m128 vtIn, const __m128 accIn)
+{
+    using namespace vu1turbo;
+    constexpr FmacInfo info = fmacInfo(I);
+    static_assert(info.kind != kNone, "not an FMAC");
+    constexpr bool special = (I & 0x3Cu) == 0x3Cu;
+    constexpr uint32_t dest = (I >> 21) & 0xFu;
+    static_assert(dest != 0u, "an FMAC with no destination does nothing");
+    static_assert(!(info.src == kOp && (dest & 1u)), "OPMULA/OPMSUB w takes the scalar path");
+    constexpr uint32_t moveMask = vu1inl::kRev4[dest];
+    constexpr uint32_t fs = (I >> 11) & 0x1Fu, ft = (I >> 16) & 0x1Fu, fd = (I >> 6) & 0x1Fu;
+    constexpr bool readsVt = info.src == kVt || info.src == kBc || info.src == kOp;
+    constexpr bool readsAcc = info.kind == kMadd || info.kind == kMsub;
+
+    __m128 vs = vsIn;
+    __m128 right;
+    if constexpr (info.src == kOp)
+    {
+        right = vtIn;
+        vs = _mm_shuffle_ps(vs, vs, _MM_SHUFFLE(3, 0, 2, 1));
+        right = _mm_shuffle_ps(right, right, _MM_SHUFFLE(3, 1, 0, 2));
+    }
+    else if constexpr (info.src == kQ)
+        right = _mm_set1_ps(v.normalizeOperand(v.m_state.q));
+    else if constexpr (info.src == kI)
+        right = _mm_set1_ps(v.normalizeOperand(v.m_state.i));
+    else
+    {
+        right = vtIn;
+        if constexpr (info.src == kBc)
+        {
+            constexpr int sh = (I & 3u) == 0u ? 0x00 : (I & 3u) == 1u ? 0x55 : (I & 3u) == 2u ? 0xAA : 0xFF;
+            right = _mm_shuffle_ps(right, right, sh);
+        }
+    }
+
+    __m128 result, zeroLanes, signSrc;
+    __m128 productZero = _mm_setzero_ps();
+    __m128 product = _mm_setzero_ps();
+    __m128i ok;
+    if constexpr (info.kind == kAdd || info.kind == kSub)
+    {
+        result = info.kind == kAdd ? _mm_add_ps(vs, right) : _mm_sub_ps(vs, right);
+        const __m128i rb = _mm_castps_si128(result);
+        const __m128 cancels = info.kind == kAdd ? _mm_cmpeq_ps(vs, _mm_xor_ps(right, _mm_set1_ps(-0.0f))) : _mm_cmpeq_ps(vs, right);
+        const __m128i zero = _mm_and_si128(_mm_cmpeq_epi32(_mm_and_si128(rb, _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128()),
+                                           _mm_castps_si128(cancels));
+        ok = _mm_or_si128(zero, normal3(rb));
+        zeroLanes = _mm_castsi128_ps(zero);
+        signSrc = result;
+    }
+    else
+    {
+        product = _mm_mul_ps(vs, right);
+        productZero = _mm_and_ps(_mm_or_ps(_mm_cmpeq_ps(vs, _mm_setzero_ps()), _mm_cmpeq_ps(right, _mm_setzero_ps())),
+                                 _mm_cmpeq_ps(product, _mm_setzero_ps()));
+        const __m128i productOk = _mm_or_si128(_mm_castps_si128(productZero), normal3(_mm_castps_si128(product)));
+        if constexpr (info.kind == kMul)
+        {
+            result = product;
+            ok = productOk;
+            zeroLanes = productZero;
+            signSrc = result;
+        }
+        else
+        {
+            const __m128 acc = accIn;
+            result = info.kind == kMadd ? _mm_add_ps(acc, product) : _mm_sub_ps(acc, product);
+            const __m128 resultZero = _mm_and_ps(productZero, _mm_cmpeq_ps(acc, _mm_setzero_ps()));
+            ok = _mm_and_si128(_mm_or_si128(_mm_castps_si128(resultZero), normal3(_mm_castps_si128(result))), productOk);
+            zeroLanes = resultZero;
+            signSrc = result;
+        }
+    }
+    if (__builtin_expect((static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(ok))) & moveMask) != moveMask, 0))
+    {
+        VU1State &s = v.m_state;
+        vu1inl::st4<0xFu>(s.vf[fs], vsIn);
+        if constexpr (readsVt)
+            vu1inl::st4<0xFu>(s.vf[ft], vtIn);
+        if constexpr (readsAcc)
+            vu1inl::st4<0xFu>(s.acc, accIn);
+        float *const out = special ? s.acc : s.vf[fd];
+        if constexpr (dest != 0xFu)
+            vu1inl::st4<0xFu>(out, dst);
+        const ColdOut o = vu1TurboFmacCold<I, WantMac, WantCur>(v, mac, cur);
+        st.zero[15] = _mm_or_ps(st.zero[15], o.st.zero);
+        st.sign[15] = _mm_or_ps(st.sign[15], o.st.sign);
+        st.slow |= o.st.slow;
+        mac = o.mac;
+        cur = o.cur;
+        dst = vu1inl::ld4(out);
+        return;
+    }
+    dst = blendDest<dest>(dst, result);
+    if constexpr (info.kind == kMadd || info.kind == kMsub)
+    {
+        st.zero[dest] = _mm_or_ps(st.zero[dest], productZero);
+        st.sign[dest] = _mm_or_ps(st.sign[dest], _mm_or_ps(signSrc, product));
+    }
+    else
+    {
+        st.zero[dest] = _mm_or_ps(st.zero[dest], zeroLanes);
+        st.sign[dest] = _mm_or_ps(st.sign[dest], signSrc);
+    }
+    if constexpr (WantMac || WantCur)
+    {
+        const uint32_t zeros = static_cast<uint32_t>(_mm_movemask_ps(zeroLanes)) & moveMask;
+        const uint32_t signs = static_cast<uint32_t>(_mm_movemask_ps(signSrc)) & moveMask;
+        if constexpr (WantMac)
+            mac = static_cast<uint32_t>(vu1inl::kRev4[zeros]) | (static_cast<uint32_t>(vu1inl::kRev4[signs]) << 4);
+        if constexpr (WantCur)
+            cur = (zeros ? 0x1u : 0u) | (signs ? 0x2u : 0u);
+    }
+}
+
+// CLIP's judgement bits from register values (vu1TurboClipBits on locals).
+VU1_FORCEINLINE uint32_t vu1TurboClipBitsL(__m128 fsv, __m128 ftv)
+{
+    const uint32_t wBits = static_cast<uint32_t>(_mm_extract_ps(ftv, 3));
+    const int32_t limit = (wBits & 0x7F800000u) != 0u ? static_cast<int32_t>(wBits & 0x7FFFFFFFu) : 0x007FFFFF;
+    const __m128i bits = _mm_castps_si128(fsv);
+    const __m128i lim = _mm_set1_epi32(limit);
+    const uint32_t pos = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(bits, lim))));
+    const uint32_t neg = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(
+        _mm_cmpgt_epi32(_mm_xor_si128(bits, _mm_set1_epi32(static_cast<int>(0x80000000u))), lim))));
+    return (pos & 1u) | ((neg & 1u) << 1) | ((pos & 2u) << 1) | ((neg & 2u) << 2) | ((pos & 4u) << 2) | ((neg & 4u) << 3);
 }
 
 // The sticky bits a segment's FMACs set (bits Z, S, U, O of the status flag before the << 6).

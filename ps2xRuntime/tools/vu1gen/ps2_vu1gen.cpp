@@ -355,6 +355,7 @@ static std::vector<bool> deadMacProgram(VU1Fast &dec, const Program &p, const st
     return dead;
 }
 
+static bool g_skipReady = true;   // s3recomp: no scoreboard stores for results ready when the block can be left
 static bool g_inlineStalls = true; // s3recomp: exact pairs take VF/VI stalls inline (see emitPair)
 static bool g_programWritesZeroRegs = true; // s3recomp: per program, set before its blocks are emitted
 
@@ -599,73 +600,186 @@ static void emitTurboSegment(std::string &o, const std::vector<VU1Fast::DecodedI
         if (m || c) late.push_back(int(k));
     }
 
-    emit(o, "  { // turbo 0x%04X-0x%04X\n", start + s * 8u, start + (e - 1u) * 8u);
+    // s3recomp: register cache. VF registers 1..31 and ACC (32) live in locals rvN while the segment
+    // runs; a local is loaded from v.m_state at its first read and written back (if changed) before
+    // anything out of line reads it and at the segment's end. VF0 is never cached (it is read from
+    // v.m_state each time, and every instruction that writes it takes the memory path).
+    struct RegCache
+    {
+        bool cached[33] = {}, dirty[33] = {}, used[33] = {};
+        std::string *out = nullptr;
+        static std::string name(unsigned r) { return r == 32u ? std::string("rvacc") : "rv" + std::to_string(r); }
+        static std::string mem(unsigned r) { return r == 32u ? std::string("v.m_state.acc") : "v.m_state.vf[" + std::to_string(r) + "]"; }
+        std::string get(unsigned r)
+        {
+            if (r == 0u)
+                return "vu1inl::ld4(v.m_state.vf[0])";
+            used[r] = true;
+            if (!cached[r])
+            {
+                emit(*out, "    %s = vu1inl::ld4(%s);\n", name(r).c_str(), mem(r).c_str());
+                cached[r] = true;
+                dirty[r] = false;
+            }
+            return name(r);
+        }
+        std::string lhs(unsigned r) { used[r] = true; return name(r); } // a full write: no load first
+        void set(unsigned r) { cached[r] = true; dirty[r] = true; }
+        void flush(unsigned r)
+        {
+            if (r != 0u && cached[r] && dirty[r])
+            {
+                emit(*out, "    vu1inl::st4<0xFu>(%s, %s);\n", mem(r).c_str(), name(r).c_str());
+                dirty[r] = false;
+            }
+        }
+        void flushAll() { for (unsigned r = 1; r <= 32u; ++r) flush(r); }
+        void drop(unsigned r) { if (r != 0u) { cached[r] = false; dirty[r] = false; } } // memory now holds the value
+        void dropAll() { for (unsigned r = 1; r <= 32u; ++r) drop(r); }
+    };
+    std::string body;
+    RegCache rc;
+    rc.out = &body;
+    // memory path for one instruction: write back what it reads (and a register it only partly
+    // writes), run it, then forget the registers it writes.
+    auto opaque = [&](const VU1Fast::InstructionUsage &u) {
+        for (uint32_t r = 0; r < u.vfReadCount; ++r)
+            if (u.vfRead[r].lanes) rc.flush(u.vfRead[r].reg);
+        if (u.accRead) rc.flush(32u);
+        if (u.vfWrite.reg) rc.flush(u.vfWrite.reg);
+        if (u.accWrite) rc.flush(32u);
+    };
+    auto opaqueAfter = [&](const VU1Fast::InstructionUsage &u) {
+        if (u.vfWrite.reg) rc.drop(u.vfWrite.reg);
+        if (u.accWrite) rc.drop(32u);
+    };
     if (anyFmac)
-        emit(o, "    vu1turbo::Sticky tst{_mm_setzero_ps(), _mm_setzero_ps(), 0u};\n    uint32_t tcur = v.m_state.status & 0xFu, tdummy = 0u;\n");
+        emit(body, "    vu1turbo::Sticky tst{_mm_setzero_ps(), _mm_setzero_ps(), 0u};\n    uint32_t tcur = v.m_state.status & 0xFu, tdummy = 0u;\n");
     if (!clipWriters.empty())
-        emit(o, "    uint32_t twc = v.m_workingClip;\n");
+        emit(body, "    uint32_t twc = v.m_workingClip;\n");
     if (clearBackup)
-        emit(o, "    v.m_viBranchBackupValid = false;\n");
+        emit(body, "    v.m_viBranchBackupValid = false;\n");
     for (uint32_t k = s; k < e; ++k)
     {
         const auto &x = d[k];
         const uint32_t A = start + k * 8u;
         const int c = issue[k];
-        emit(o, "    // 0x%04X\n", A);
+        emit(body, "    // 0x%04X\n", A);
         const auto f = vu1turbo::fmacInfo(x.upper);
         const bool upperReadsQ = !isUpperNop(x.upper) && upperIsTurboFmac(x.upper) && f.src == vu1turbo::kQ;
         if (upperReadsQ || lowerIsFdivIssue(x) || lowerIsMfp(x))
-            emit(o, "    v.m_cycle = b + %du; v.commitIfDue();\n", c);
+            emit(body, "    v.m_cycle = b + %du; v.commitIfDue();\n", c);
         const uint8_t writtenVi = x.viWriteMask ? static_cast<uint8_t>(__builtin_ctz(x.viWriteMask)) : 0u;
         const bool records = writtenVi && x.lowerUsage.delaysNextBranchRead && k + 1u == e;
         if (records)
-            emit(o, "    const int32_t oldVi = v.m_state.vi[%u];\n", writtenVi);
-        // upper
+            emit(body, "    const int32_t oldVi = v.m_state.vi[%u];\n", writtenVi);
+        const bool lowerNop = x.iBit || x.lower == 0u || x.lower == 0x8000033Cu;
+        const uint32_t op = x.lower >> 25;
+        const unsigned it = (x.lower >> 16) & 0xFu, is = (x.lower >> 11) & 0xFu;
+        auto macSrc = [&]() {
+            const int j = visibleWriter(macWriters, int(k));
+            return j >= 0 ? "tmac" + std::to_string(j) : "(v.commitFlags(b + " + std::to_string(c) + "u), v.m_state.mac)";
+        };
+        auto clipSrc = [&]() {
+            const int j = visibleWriter(clipWriters, int(k));
+            return j >= 0 ? "tclip" + std::to_string(j) : "(v.commitFlags(b + " + std::to_string(c) + "u), v.m_state.clip)";
+        };
+        const bool shadow = x.upperVfShadowReg && (upperIsTurboFmac(x.upper) || upperIsClip(x.upper) ||
+                                                   (!isUpperNop(x.upper) && vu1turbo::isMiscNoFlags(x.upper) && ((x.upper >> 21) & 0xFu) != 0u));
+        if (shadow)
+        {
+            // the lower instruction reads or writes the register the upper one writes: the memory
+            // path, exactly as before
+            rc.flushAll();
+            rc.dropAll();
+        }
+        // ---- upper
         std::string up;
         if (upperIsTurboFmac(x.upper))
         {
             char mv[32] = "tdummy";
             if (needMac.count(int(k)))
             {
-                emit(o, "    uint32_t tmac%u = 0u;\n", k);
+                emit(body, "    uint32_t tmac%u = 0u;\n", k);
                 std::snprintf(mv, sizeof mv, "tmac%u", k);
             }
-            char buf[200];
-            std::snprintf(buf, sizeof buf, "vu1TurboFmac<0x%08Xu, %s, %s>(v, tst, %s, %s);", x.upper, needMac.count(int(k)) ? "true" : "false",
-                          int(k) == lastFmac ? "true" : "false", mv, int(k) == lastFmac ? "tcur" : "tdummy");
-            up = buf;
+            const bool special = (x.upper & 0x3Cu) == 0x3Cu;
+            const unsigned ufs = (x.upper >> 11) & 0x1Fu, uft = (x.upper >> 16) & 0x1Fu, ufd = (x.upper >> 6) & 0x1Fu;
+            const unsigned udest = (x.upper >> 21) & 0xFu;
+            const bool readsVt = f.src == vu1turbo::kVt || f.src == vu1turbo::kBc || f.src == vu1turbo::kOp;
+            const bool readsAcc = f.kind == vu1turbo::kMadd || f.kind == vu1turbo::kMsub;
+            const char *wm = needMac.count(int(k)) ? "true" : "false";
+            const char *wc = int(k) == lastFmac ? "true" : "false";
+            const char *cv = int(k) == lastFmac ? "tcur" : "tdummy";
+            if (shadow || (!special && ufd == 0u))
+            {
+                char buf[200];
+                std::snprintf(buf, sizeof buf, "vu1TurboFmac<0x%08Xu, %s, %s>(v, tst, %s, %s);", x.upper, wm, wc, mv, cv);
+                up = buf;
+                if (!shadow)
+                {
+                    opaque(x.upperUsage);
+                    emit(body, "    %s\n", up.c_str());
+                    opaqueAfter(x.upperUsage);
+                    up.clear();
+                }
+            }
+            else
+            {
+                const unsigned dreg = special ? 32u : ufd;
+                const std::string vsx = rc.get(ufs);
+                const std::string vtx = readsVt ? rc.get(uft) : std::string("_mm_setzero_ps()");
+                const std::string accx = readsAcc ? rc.get(32u) : std::string("_mm_setzero_ps()");
+                const std::string dx = udest == 0xFu ? rc.lhs(dreg) : rc.get(dreg);
+                emit(body, "    vu1TurboFmacL<0x%08Xu, %s, %s>(v, tst, %s, %s, %s, %s, %s, %s);\n", x.upper, wm, wc, mv, cv,
+                     dx.c_str(), vsx.c_str(), vtx.c_str(), accx.c_str());
+                rc.set(dreg);
+            }
         }
         else if (upperIsClip(x.upper))
         {
-            char buf[160];
-            std::snprintf(buf, sizeof buf, "twc = ((twc << 6) | vu1TurboClipBits<0x%08Xu>(v)) & 0xFFFFFFu;", x.upper);
+            const unsigned ufs = (x.upper >> 11) & 0x1Fu, uft = (x.upper >> 16) & 0x1Fu;
+            char buf[200];
+            if (shadow)
+                std::snprintf(buf, sizeof buf, "twc = ((twc << 6) | vu1TurboClipBits<0x%08Xu>(v)) & 0xFFFFFFu;", x.upper);
+            else
+            {
+                const std::string a = rc.get(ufs), b2 = rc.get(uft);
+                std::snprintf(buf, sizeof buf, "twc = ((twc << 6) | vu1TurboClipBitsL(%s, %s)) & 0xFFFFFFu;", a.c_str(), b2.c_str());
+            }
             up = buf;
             if (needClip.count(int(k)))
                 up += " const uint32_t tclip" + std::to_string(k) + " = twc;";
+            if (!shadow)
+            {
+                emit(body, "    %s\n", up.c_str());
+                up.clear();
+            }
         }
         else if (!isUpperNop(x.upper) && vu1turbo::isMiscNoFlags(x.upper) && ((x.upper >> 21) & 0xFu) != 0u)
         {
             char buf[64];
             std::snprintf(buf, sizeof buf, "v.execUpperInlDaz(0x%08Xu);", x.upper);
             up = buf;
+            if (!shadow)
+            {
+                opaque(x.upperUsage);
+                emit(body, "    %s\n", up.c_str());
+                opaqueAfter(x.upperUsage);
+                up.clear();
+            }
         }
-        // lower
-        std::string lo;
-        const bool lowerNop = x.iBit || x.lower == 0u || x.lower == 0x8000033Cu;
+        // ---- lower
+        std::string lo;     // memory-path text (shadow pairs, or instructions without a local form)
+        bool loDone = false; // emitted already in register form
         if (!lowerNop)
         {
-            const uint32_t op = x.lower >> 25;
-            const unsigned it = (x.lower >> 16) & 0xFu, is = (x.lower >> 11) & 0xFu;
-            auto macSrc = [&]() {
-                const int j = visibleWriter(macWriters, int(k));
-                return j >= 0 ? "tmac" + std::to_string(j) : "(v.commitFlags(b + " + std::to_string(c) + "u), v.m_state.mac)";
-            };
-            auto clipSrc = [&]() {
-                const int j = visibleWriter(clipWriters, int(k));
-                return j >= 0 ? "tclip" + std::to_string(j) : "(v.commitFlags(b + " + std::to_string(c) + "u), v.m_state.clip)";
-            };
-            char buf[256];
+            char buf[320];
             const uint32_t imm24 = x.lower & 0xFFFFFFu;
+            const unsigned ldest = (x.lower >> 21) & 0xFu;
+            const unsigned lft = (x.lower >> 16) & 0x1Fu, lfs = (x.lower >> 11) & 0x1Fu;
+            const bool special = op == 0x40u && (x.lower & 0x3Cu) == 0x3Cu;
+            const uint32_t funct2 = (x.lower & 3u) | ((x.lower >> 4) & 0x7Cu);
             if (op == 0x18u)
                 std::snprintf(buf, sizeof buf, "v.m_state.vi[%u] = ((%s & 0xFFFFu) == (uint32_t)(uint16_t)v.m_state.vi[%u]) ? 1 : 0;", it, macSrc().c_str(), is);
             else if (op == 0x1Au)
@@ -681,66 +795,149 @@ static void emitTurboSegment(std::string &o, const std::vector<VU1Fast::DecodedI
             else if (op == 0x1Cu)
                 std::snprintf(buf, sizeof buf, "v.m_state.vi[%u] = static_cast<int32_t>(%s & 0x0FFFu);", it, clipSrc().c_str());
             else
-            {
-                if (lowerIsFdivIssue(x) || lowerIsMfp(x))
-                    std::snprintf(buf, sizeof buf, "v.execLowerInl(0x%08Xu, v.m_activeVuData, 0x4000u, *v.m_activeGs, v.m_activeMemory, 0x%08Xu);", x.lower, x.upper);
-                else
-                    std::snprintf(buf, sizeof buf, "v.execLowerInl(0x%08Xu, v.m_activeVuData, 0x4000u, *v.m_activeGs, v.m_activeMemory, 0x%08Xu);", x.lower, x.upper);
-            }
+                std::snprintf(buf, sizeof buf, "v.execLowerInl(0x%08Xu, v.m_activeVuData, 0x4000u, *v.m_activeGs, v.m_activeMemory, 0x%08Xu);", x.lower, x.upper);
             lo = buf;
+            const bool flagOp = op == 0x18u || op == 0x1Au || op == 0x1Bu || op == 0x10u || op == 0x12u || op == 0x13u || op == 0x1Cu;
+            if (!shadow)
+            {
+                if (flagOp)
+                {
+                    emit(body, "    %s\n", lo.c_str());
+                    loDone = true;
+                }
+                else if (op == 0x00u && lft != 0u && ldest != 0u) // LQ
+                {
+                    const int imm = int(int16_t(int32_t(x.lower << 21) >> 21));
+                    const std::string dx = ldest == 0xFu ? rc.lhs(lft) : rc.get(lft);
+                    const std::string ld = "vu1turbo::lqLoad(v.m_activeVuData, (((uint32_t)(int32_t)(v.m_state.vi[" + std::to_string(is) + "] + (" + std::to_string(imm) + "))) * 16u) & 0x3FF0u)";
+                    if (ldest == 0xFu)
+                        emit(body, "    %s = %s;\n", dx.c_str(), ld.c_str());
+                    else
+                        emit(body, "    %s = vu1turbo::blendDest<0x%Xu>(%s, %s);\n", dx.c_str(), ldest, dx.c_str(), ld.c_str());
+                    rc.set(lft);
+                    loDone = true;
+                }
+                else if (op == 0x01u && ldest != 0u) // SQ
+                {
+                    const int imm = int(int16_t(int32_t(x.lower << 21) >> 21));
+                    const std::string sx = rc.get(lfs);
+                    emit(body, "    vu1turbo::sqStore<0x%Xu>(v, (((uint32_t)(int32_t)(v.m_state.vi[%u] + (%d))) * 16u) & 0x3FF0u, %s);\n",
+                         ldest, it, imm, sx.c_str());
+                    loDone = true;
+                }
+                else if (special && (funct2 == 0x30u || funct2 == 0x31u) && lft != 0u && ldest != 0u) // MOVE, MR32
+                {
+                    const std::string sx = rc.get(lfs);
+                    const std::string val = funct2 == 0x30u ? sx : "_mm_shuffle_ps(" + sx + ", " + sx + ", _MM_SHUFFLE(0, 3, 2, 1))";
+                    // (read the source before a full write of the same register replaces the local)
+                    if (ldest == 0xFu)
+                    {
+                        emit(body, "    { const __m128 mv = %s; %s = mv; }\n", val.c_str(), rc.lhs(lft).c_str());
+                    }
+                    else
+                    {
+                        const std::string dx = rc.get(lft);
+                        emit(body, "    %s = vu1turbo::blendDest<0x%Xu>(%s, %s);\n", dx.c_str(), ldest, dx.c_str(), val.c_str());
+                    }
+                    rc.set(lft);
+                    loDone = true;
+                }
+                else if (special && (funct2 == 0x34u || funct2 == 0x36u) && lft != 0u && ldest != 0u) // LQI, LQD
+                {
+                    const std::string dx = ldest == 0xFu ? rc.lhs(lft) : rc.get(lft);
+                    if (funct2 == 0x36u && is != 0u)
+                        emit(body, "    v.m_state.vi[%u] = (int16_t)(v.m_state.vi[%u] - 1);\n", is, is);
+                    const std::string ld = "vu1turbo::lqLoad(v.m_activeVuData, (((uint32_t)(uint16_t)v.m_state.vi[" + std::to_string(is) + "]) * 16u) & 0x3FF0u)";
+                    if (ldest == 0xFu)
+                        emit(body, "    %s = %s;\n", dx.c_str(), ld.c_str());
+                    else
+                        emit(body, "    %s = vu1turbo::blendDest<0x%Xu>(%s, %s);\n", dx.c_str(), ldest, dx.c_str(), ld.c_str());
+                    if (funct2 == 0x34u && is != 0u)
+                        emit(body, "    v.m_state.vi[%u] = (int16_t)(v.m_state.vi[%u] + 1);\n", is, is);
+                    rc.set(lft);
+                    loDone = true;
+                }
+                else if (special && (funct2 == 0x35u || funct2 == 0x37u) && ldest != 0u) // SQI, SQD
+                {
+                    const std::string sx = rc.get(lfs);
+                    if (funct2 == 0x37u && it != 0u)
+                        emit(body, "    v.m_state.vi[%u] = (int16_t)(v.m_state.vi[%u] - 1);\n", it, it);
+                    emit(body, "    vu1turbo::sqStore<0x%Xu>(v, (((uint32_t)(uint16_t)v.m_state.vi[%u]) * 16u) & 0x3FF0u, %s);\n", ldest, it, sx.c_str());
+                    if (funct2 == 0x35u && it != 0u)
+                        emit(body, "    v.m_state.vi[%u] = (int16_t)(v.m_state.vi[%u] + 1);\n", it, it);
+                    loDone = true;
+                }
+                else
+                {
+                    opaque(x.lowerUsage);
+                    emit(body, "    %s\n", lo.c_str());
+                    opaqueAfter(x.lowerUsage);
+                    loDone = true;
+                }
+            }
         }
-        if (x.iBit)
+        if (shadow)
         {
-            if (!up.empty()) emit(o, "    %s\n", up.c_str());
-            emit(o, "    { uint32_t ib = 0x%08Xu; float f; std::memcpy(&f, &ib, 4); v.m_state.i = v.normalizeOperand(f); }\n", x.lower);
+            // memory path, as before (everything was written back and forgotten above)
+            if (x.iBit)
+            {
+                if (!up.empty()) emit(body, "    %s\n", up.c_str());
+                emit(body, "    { uint32_t ib = 0x%08Xu; float f; std::memcpy(&f, &ib, 4); v.m_state.i = v.normalizeOperand(f); }\n", x.lower);
+            }
+            else
+            {
+                const unsigned R = x.upperVfShadowReg;
+                emit(body, "    { float oldVf[4], upperVf[4]; std::memcpy(oldVf, v.m_state.vf[%u], 16);\n      %s\n      std::memcpy(upperVf, v.m_state.vf[%u], 16); std::memcpy(v.m_state.vf[%u], oldVf, 16);\n", R, up.c_str(), R, R);
+                if (!lo.empty()) emit(body, "      %s\n", lo.c_str());
+                emit(body, "      std::memcpy(v.m_state.vf[%u], upperVf, 16); }\n", R);
+            }
         }
-        else if (x.upperVfShadowReg && !up.empty())
-        {
-            const unsigned R = x.upperVfShadowReg;
-            emit(o, "    { float oldVf[4], upperVf[4]; std::memcpy(oldVf, v.m_state.vf[%u], 16);\n      %s\n      std::memcpy(upperVf, v.m_state.vf[%u], 16); std::memcpy(v.m_state.vf[%u], oldVf, 16);\n", R, up.c_str(), R, R);
-            if (!lo.empty()) emit(o, "      %s\n", lo.c_str());
-            emit(o, "      std::memcpy(v.m_state.vf[%u], upperVf, 16); }\n", R);
-        }
-        else
-        {
-            if (!up.empty()) emit(o, "    %s\n", up.c_str());
-            if (!lo.empty()) emit(o, "    %s\n", lo.c_str());
-        }
+        else if (x.iBit)
+            emit(body, "    { uint32_t ib = 0x%08Xu; float f; std::memcpy(&f, &ib, 4); v.m_state.i = v.normalizeOperand(f); }\n", x.lower);
+        (void)loDone;
         if (writtenVi)
-            emit(o, "    v.m_state.vi[%u] = static_cast<int16_t>(v.m_state.vi[%u]);\n", writtenVi, writtenVi);
+            emit(body, "    v.m_state.vi[%u] = static_cast<int16_t>(v.m_state.vi[%u]);\n", writtenVi, writtenVi);
         for (auto &[r, l] : storeVf[k])
         {
             int lat = 0;
             for (uint32_t w = 0; w < x.writeCount; ++w)
                 if ((x.writeReg[w] & 31) == r && (x.writeLanes[w] & (8u >> l))) lat = x.writeLatency[w];
-            emit(o, "    v.m_vfReady[%d][%d] = b + %du;\n", r, l, c + lat);
+            emit(body, "    v.m_vfReady[%d][%d] = b + %du;\n", r, l, c + lat);
         }
         for (int r : storeVi[k])
-            emit(o, "    v.m_viReady[%d] = b + %du;\n", r, c + x.viWriteLatency);
+            emit(body, "    v.m_viReady[%d] = b + %du;\n", r, c + x.viWriteLatency);
         if (records)
-            emit(o, "    v.recordViWriteForBranch(%u, oldVi);\n", writtenVi);
+            emit(body, "    v.recordViWriteForBranch(%u, oldVi);\n", writtenVi);
         if (g_programWritesZeroRegs)
-            emit(o, "    v.resetZeroRegs();\n");
+            emit(body, "    v.resetZeroRegs();\n");
     }
+    rc.flushAll();
     // End of the segment: the core's cycle, then the flag results as the pipeline holds them now.
-    emit(o, "    v.m_cycle = b + %du;\n", E);
+    emit(body, "    v.m_cycle = b + %du;\n", E);
     if (directMac >= 0 || directClip >= 0)
-        emit(o, "    v.commitFlags(b + %du);\n", E);
+        emit(body, "    v.commitFlags(b + %du);\n", E);
     if (directMac >= 0)
-        emit(o, "    v.m_state.mac = tmac%d;\n", directMac);
+        emit(body, "    v.m_state.mac = tmac%d;\n", directMac);
     if (directClip >= 0)
-        emit(o, "    v.m_state.clip = tclip%d;\n", directClip);
+        emit(body, "    v.m_state.clip = tclip%d;\n", directClip);
     for (int j : late)
     {
         const bool m = upperIsTurboFmac(d[j].upper);
-        emit(o, "    v.turboPushFlag(b + %du, %s, %s, %s, %s);\n", issue[j], m ? "true" : "false",
+        emit(body, "    v.turboPushFlag(b + %du, %s, %s, %s, %s);\n", issue[j], m ? "true" : "false",
              m ? ("tmac" + std::to_string(j)).c_str() : "0u", m ? "false" : "true", m ? "0u" : ("tclip" + std::to_string(j)).c_str());
     }
     if (anyFmac)
-        emit(o, "    v.m_state.status = (v.m_state.status & 0xFF0u) | tcur | (vu1TurboStickyBits(tst) << 6);\n");
+        emit(body, "    v.m_state.status = (v.m_state.status & 0xFF0u) | tcur | (vu1TurboStickyBits(tst) << 6);\n");
     if (!clipWriters.empty())
-        emit(o, "    v.m_workingClip = twc;\n");
-    emit(o, "    v.commitIfDue();\n  }\n");
+        emit(body, "    v.m_workingClip = twc;\n");
+    emit(body, "    v.commitIfDue();\n  }\n");
+    emit(o, "  { // turbo 0x%04X-0x%04X\n", start + s * 8u, start + (e - 1u) * 8u);
+    std::string decl;
+    for (unsigned r = 1; r <= 32u; ++r)
+        if (rc.used[r]) decl += (decl.empty() ? "    __m128 " : ", ") + RegCache::name(r);
+    if (!decl.empty())
+        o += decl + ";\n";
+    o += body;
 }
 
 // Returns false (emitting nothing) when the block cannot be lean.
@@ -898,11 +1095,28 @@ static bool emitLeanBlock(std::string &o, VU1Fast &dec, const Program &p, uint32
     // last writer of each (reg, lane) / vi in the block: its readiness is stored for later blocks
     std::vector<std::vector<std::pair<int, int>>> storeVf(n);
     std::vector<std::vector<int>> storeVi(n);
+    // s3recomp: a (reg, lane) whose last write in the block is ready by the earliest cycle at which
+    // control can leave the block needs no scoreboard store: its readiness (as stored) and the value
+    // left there by code before the block (ready by entry - 1 + the longest latency, see the guard)
+    // are then both no later than the cycle at which anything reads the scoreboard again (only the
+    // next block's entry and the exact path do, and the cycle never goes back), so every later
+    // readiness check has the same outcome. Nothing inside a lean block reads it.
+    int minExit = total;
+    for (uint32_t k = 0; k < n; ++k)
+        if (pairIsControl(d[k])) { minExit = std::min(minExit, issue[k]); break; }
+    const bool skipReady = g_skipReady && g_maxLatency.vf - 1 <= minExit;
     for (int r = 0; r < 32; ++r)
         for (int l = 0; l < 4; ++l)
-            if (lastVf[r][l] >= 0) storeVf[lastVf[r][l]].push_back({r, l});
+            if (lastVf[r][l] >= 0)
+            {
+                if (skipReady && issue[lastVf[r][l]] + latVf[r][l] <= minExit)
+                    continue;
+                storeVf[lastVf[r][l]].push_back({r, l});
+            }
+    const bool skipReadyVi = g_skipReady && g_maxLatency.vi - 1 <= minExit;
     for (int r = 0; r < 16; ++r)
-        if (lastVi[r] >= 0) storeVi[lastVi[r]].push_back(r);
+        if (lastVi[r] >= 0 && !(skipReadyVi && issue[lastVi[r]] + latVi[r] <= minExit))
+            storeVi[lastVi[r]].push_back(r);
     bool prevRecorded = false;
     bool lastPlain = false;
     for (uint32_t k = 0; k < n; ++k)
@@ -1029,6 +1243,8 @@ int main(int argc, char **argv)
             g_turbo = false;
         else if (arg == "--no-inline-stalls")
             g_inlineStalls = false;
+        else if (arg == "--no-skip-ready")
+            g_skipReady = false;
         else if (arg == "--tag" && a + 1 < argc)
             tag = argv[++a];
         else

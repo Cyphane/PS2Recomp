@@ -557,16 +557,19 @@ public: // generated VU1 code accesses the core directly
     {
         if (m_activeVuData && address + 16u <= m_activeVuDataSize)
         {
-            uint8_t *dst = m_activeVuData + address;
-            if (laneMask == 0xFu)
-            {
-                __builtin_memcpy(dst, words, 16);
-                return;
-            }
-            if (laneMask & 0x8u) __builtin_memcpy(dst, &words[0], 4);
-            if (laneMask & 0x4u) __builtin_memcpy(dst + 4, &words[1], 4);
-            if (laneMask & 0x2u) __builtin_memcpy(dst + 8, &words[2], 4);
-            if (laneMask & 0x1u) __builtin_memcpy(dst + 12, &words[3], 4);
+            // s3recomp: typed 32-bit stores, not memcpy (a char store may change anything, so the
+            // compiler would reload the core's pointers and VF registers after every SQ in generated
+            // code). VU memory is otherwise only read through memcpy or out of line.
+#if defined(__GNUC__) || defined(__clang__)
+            typedef uint32_t vuWord __attribute__((aligned(1)));
+#else
+            typedef uint32_t vuWord;
+#endif
+            vuWord *dst = reinterpret_cast<vuWord *>(m_activeVuData + address);
+            if (laneMask & 0x8u) dst[0] = words[0];
+            if (laneMask & 0x4u) dst[1] = words[1];
+            if (laneMask & 0x2u) dst[2] = words[2];
+            if (laneMask & 0x1u) dst[3] = words[3];
         }
     }
     void queueVfWrite(uint8_t reg, uint8_t laneMask, const float value[4], uint32_t latency);
